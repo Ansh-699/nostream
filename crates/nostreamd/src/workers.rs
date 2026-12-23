@@ -7,31 +7,22 @@ use nostream_core::lifecycle::ShutdownState;
 use nostream_services::ServiceContext;
 use nostream_services::scheduler::{Supervisor, supervisor_drain_deadline_from_env};
 use nostream_services::tor::{HiddenServiceOutcome, TorConfig, ensure_hidden_service};
-use nostream_services::workers::{dvm_orchestrator, maintenance};
+use nostream_services::workers::{dvm_orchestrator, maintenance, membership_list};
 
 use crate::error::DaemonError;
 
 /// Starts the registered workers and returns when the supervisor drains, or earlier if every
-/// worker has finished on its own (both registered kinds loop until the drain).
+/// worker has finished on its own (every registered kind loops until the drain).
 ///
-/// Registered: one maintenance worker, and one DVM orchestrator per `dvm.workers[i]`. The
-/// relay-monitor worker is issue #865's and is not registered here.
+/// Registered: one maintenance worker, one membership-list reconciler, and one DVM orchestrator
+/// per `dvm.workers[i]`. The membership-list reconciler signs the kind-13534 list a keyless
+/// `--mcp-stdio` sidecar wrote but could not publish. The relay-monitor worker is issue #865's
+/// and is not registered here.
 pub async fn spawn_workers(
     context: ServiceContext,
     shutdown: ShutdownState,
 ) -> Result<(), DaemonError> {
-    let mut supervisor =
-        Supervisor::new(shutdown).with_drain_deadline(supervisor_drain_deadline_from_env());
-
-    let (_, maintenance_spec) = maintenance::maintenance_worker(&context)
-        .map_err(|error| worker_setup("maintenance worker", error))?;
-    supervisor.register(maintenance_spec);
-
-    for spec in dvm_orchestrator::dvm_specs(&context)
-        .map_err(|error| worker_setup("dvm orchestrator", error))?
-    {
-        supervisor.register(spec);
-    }
+    let supervisor = build_workers(&context, shutdown)?;
 
     tracing::info!(workers = supervisor.len(), "workers registered");
 
@@ -39,6 +30,30 @@ pub async fn spawn_workers(
         .run()
         .await
         .map_err(|error| DaemonError::Setup(format!("supervisor: {error}")))
+}
+
+/// The supervisor [`spawn_workers`] runs: one maintenance worker, one membership-list
+/// reconciler and one DVM orchestrator per configured worker.
+fn build_workers(
+    context: &ServiceContext,
+    shutdown: ShutdownState,
+) -> Result<Supervisor, DaemonError> {
+    let mut supervisor =
+        Supervisor::new(shutdown).with_drain_deadline(supervisor_drain_deadline_from_env());
+
+    let (_, maintenance_spec) = maintenance::maintenance_worker(context)
+        .map_err(|error| worker_setup("maintenance worker", error))?;
+    supervisor.register(maintenance_spec);
+
+    supervisor.register(membership_list::membership_list_worker(context));
+
+    for spec in dvm_orchestrator::dvm_specs(context)
+        .map_err(|error| worker_setup("dvm orchestrator", error))?
+    {
+        supervisor.register(spec);
+    }
+
+    Ok(supervisor)
 }
 
 /// A worker that cannot be built is reported where it happens: `serve` only joins the task
@@ -92,4 +107,28 @@ pub async fn spawn_tor(
     bootstrap.shutdown().await;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn spawn_workers_registers_the_membership_list_reconciler() {
+        let context = nostream_services::testing::context(nostream_services::testing::settings());
+        let supervisor = build_workers(&context, ShutdownState::new()).expect("the workers build");
+        let names = supervisor.worker_names();
+
+        assert!(
+            names.contains(&"membership-list"),
+            "the membership-list reconciler is registered: {names:?}"
+        );
+        assert!(
+            names.contains(&"maintenance"),
+            "the maintenance worker is registered: {names:?}"
+        );
+        assert_eq!(names.len(), 2, "no DVM worker is configured: {names:?}");
+    }
 }

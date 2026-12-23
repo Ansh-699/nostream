@@ -1,7 +1,7 @@
 //! `migrate pg-to-lmdb`: the copy of the Postgres store into an LMDB one.
 //!
 //! The seam is `nostream_storage::migration` — a paged read of each source table and an exact
-//! write of each row, neither of which the nine repository traits can express. This module owns
+//! write of each row, neither of which the ten repository traits can express. This module owns
 //! what the seam's caller owns: the manifest, the checksum, resume, the verification pass and
 //! the run's own measurement (`docs/rewrite/decisions/0013-pg-to-lmdb-migration.md`).
 //!
@@ -23,7 +23,7 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use nostream_storage::migration::{MigratedTable, MigrationRow, MigrationSource, MigrationTarget};
-use nostream_storage::{LmdbBackend, PostgresBackend};
+use nostream_storage::{LmdbBackend, PostgresBackend, StorageError};
 use sha2::{Digest, Sha256};
 
 use crate::config::CommandOutput;
@@ -33,7 +33,7 @@ use crate::error::CliError;
 const MANIFEST_FILE: &str = "migration-manifest.json";
 
 /// The manifest format this tool writes.
-const MANIFEST_FORMAT: u32 = 2;
+const MANIFEST_FORMAT: u32 = 3;
 
 /// The options one run carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -362,7 +362,7 @@ pub async fn migrate_with(
 }
 
 /// The verification pass: fold each table in the store the way the copy folded it, and compare
-/// the nine entries with the manifest.
+/// the ten entries with the manifest.
 ///
 /// Every table is paged to its end, so a table longer than one page is read rather than cut at
 /// its first. The pass writes nothing to the store and never opens the source; it proves the
@@ -699,7 +699,7 @@ fn read_manifest(root: &Path, target: &Path) -> Result<Option<Manifest>, CliErro
         ))));
     }
 
-    // A manifest is this tool's only when it describes all nine tables and the two it leaves
+    // A manifest is this tool's only when it describes all ten tables and the two it leaves
     // alone. `Manifest::get` answers an empty entry for a table the file does not name, so a
     // partial file would restart every table at `rows: 0` over a store of unknown contents and
     // skip R7's refusal entirely.
@@ -712,7 +712,7 @@ fn read_manifest(root: &Path, target: &Path) -> Result<Option<Manifest>, CliErro
         let missing: Vec<&str> = expected.difference(&named).copied().collect();
         let unknown: Vec<&str> = named.difference(&expected).copied().collect();
         return Err(CliError::Migrate(shown(format!(
-            "{}: the manifest does not name this tool's nine tables (missing: {}; unknown: {})",
+            "{}: the manifest does not name this tool's ten tables (missing: {}; unknown: {})",
             path.display(),
             named_list(&missing),
             named_list(&unknown)
@@ -1362,9 +1362,13 @@ async fn open_target(root: &Path, target: &Path) -> Result<LmdbBackend, CliError
 
 /// Opens the store a verify reads, read-only and creating nothing (R8).
 async fn open_existing_target(root: &Path, target: &Path) -> Result<LmdbBackend, CliError> {
-    LmdbBackend::open_existing(root)
-        .await
-        .map_err(|error| CliError::Migrate(operator_message(error.to_string(), root, target)))
+    LmdbBackend::open_existing(root).await.map_err(|error| {
+        let mut message = operator_message(error.to_string(), root, target);
+        if matches!(&error, StorageError::OutdatedStore { .. }) {
+            message.push_str("; to discard this target instead, start over on a fresh --target");
+        }
+        CliError::Migrate(message)
+    })
 }
 
 /// A failure of one table's read or write, naming the table so an operator knows which row
@@ -1911,6 +1915,7 @@ mod tests {
     /// Copies an environment's files into a directory of their own, so the copy is an inode no
     /// environment in this process has opened: heed registers an environment by its canonical
     /// path, and a second open of one path with different flags is refused.
+    #[cfg(target_os = "linux")]
     #[allow(clippy::expect_used)]
     fn copy_store(from: &Path, into: &Path) {
         #[cfg(unix)]
@@ -1930,6 +1935,7 @@ mod tests {
     /// An environment with no rows and a manifest that records it complete, both written where
     /// the command is not going to look: a test copies them to its target, so what the command
     /// opens there is an inode this process has never opened.
+    #[cfg(target_os = "linux")]
     #[allow(clippy::expect_used)]
     fn prepared_migration() -> tempfile::TempDir {
         let prepared = tempfile::tempdir().expect("a temporary directory");
@@ -1957,6 +1963,7 @@ mod tests {
     ///
     /// The step also asserts that it ran: both tests below would pass on an unswapped target, so
     /// a deleted `after_pin()` call would leave them green and the seam unguarded.
+    #[cfg(target_os = "linux")]
     #[allow(clippy::expect_used)]
     fn run_over_a_swap(verify: bool) -> (CommandOutput, String) {
         let prepared = prepared_migration();
@@ -2008,7 +2015,7 @@ mod tests {
         let (output, text) = run_over_a_swap(true);
         assert_eq!(output.exit_code, 0, "got:\n{text}");
         assert!(
-            text.contains("Verified 9 tables"),
+            text.contains("Verified 10 tables"),
             "the arm read the store its pin names, got:\n{text}"
         );
     }
@@ -2021,7 +2028,7 @@ mod tests {
         let (output, text) = run_over_a_swap(false);
         assert_eq!(output.exit_code, 0, "got:\n{text}");
         assert!(
-            text.contains("Verified 9 tables"),
+            text.contains("Verified 10 tables"),
             "the arm read the store its pin names, got:\n{text}"
         );
     }

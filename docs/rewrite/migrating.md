@@ -165,10 +165,11 @@ Starting over therefore takes a fresh `--target`, or removing the manifest and t
 together — which is what the help text says and what the two refusals protect.
 
 **A manifest of the previous format is the same dead end.** A copy interrupted under a build
-that wrote `format: 1` cannot advance that manifest: this tool refuses it by its format, `…
-manifest format 1 is not supported; this tool reads and writes 2; restart on a fresh --target`
-(`crates/nostream-cli/src/commands/migrate.rs:598-605`), and because a store that holds rows and
-carries no manifest is refused too, the run restarts on a fresh `--target` (ADR 0013, D7). The
+that wrote `format: 1` or `format: 2` cannot advance that manifest: this tool refuses it by its
+format, `… manifest format 1 is not supported; this tool reads and writes 3; restart on a fresh
+--target` (`crates/nostream-cli/src/commands/migrate.rs:697-705`), and because a store that holds
+rows and carries no manifest is refused too, the run restarts on a fresh `--target` (ADR 0013,
+D7). The format-2 refusal is deliberate: that manifest has no `peering_payments` entry. The
 refusal is the copy arm's as well as `--verify`'s: the copy reads the manifest before it dials
 the source (`crates/nostream-cli/src/commands/migrate.rs:96`, `:170`).
 
@@ -230,10 +231,10 @@ source held, so a copy that ended a table early is refused rather than called co
 A clean run prints the claim it checked:
 
 ```
-Verified 9 tables, 27 rows: the store matches the manifest, and the copy read every source row
+Verified 10 tables, 30 rows: the store matches the manifest, and the copy read every source row
 ```
 
-Demonstrated by handing the tool a manifest of the right shape (format 2) that records no rows,
+Demonstrated by handing the tool a manifest of the right shape (format 3) that records no rows,
 beside a store holding three events:
 
 ```
@@ -245,6 +246,7 @@ $ nostream-cli migrate pg-to-lmdb --target /tmp/046-scratch/mig/seed --verify
 [nip05_verifications] the manifest is incomplete
 [notification_delivery_log] the manifest is incomplete
 [notification_outbox] the manifest is incomplete
+[peering_payments] the manifest is incomplete
 [reports] the manifest is incomplete
 [users] the manifest is incomplete
 exit 1
@@ -263,7 +265,7 @@ short-page case is an executing test — `a_short_page_from_the_source_is_refuse
 `crates/nostream-cli/tests/migrate_cli.rs` — so a cursor or checksum regression that truncates a
 table reaches the cutover as a failure. [#1314](https://github.com/cameri/nostream/issues/1314),
 which recorded that neither the copy loop nor the verify loop had an executing test, no longer
-describes this tree: the copy and verify passes are driven by the 53 tests in that file.
+describes this tree: the copy and verify passes are driven by the tests in that file.
 
 Two refusals guard the manifest's shape before any table is scanned — the format one applies to
 the copy arm too, and what it means for an interrupted run is §Resume's:
@@ -271,13 +273,30 @@ the copy arm too, and what it means for an interrupted run is §Resume's:
 ```
 $ echo '{"format":1,...}' > /tmp/046-scratch/mig/seed/migration-manifest.json
 $ nostream-cli migrate pg-to-lmdb --target /tmp/046-scratch/mig/seed --verify
-Migration failed: /tmp/046-scratch/mig/seed/migration-manifest.json: manifest format 1 is not supported; this tool reads and writes 2; restart on a fresh --target
+Migration failed: /tmp/046-scratch/mig/seed/migration-manifest.json: manifest format 1 is not supported; this tool reads and writes 3; restart on a fresh --target
 exit 1
 
 $ nostream-cli migrate pg-to-lmdb --target /tmp/046-scratch/mig/empty --verify
 No store at /tmp/046-scratch/mig/empty/lmdb: a re-run resumes once the store is back. To start over, use a fresh --target, or remove /tmp/046-scratch/mig/empty/migration-manifest.json and the store together
 exit 1
 ```
+
+**An older store missing a newer named database.** `--verify` and a rerun against a completed
+manifest open the store read-only and never create named databases. A store written before this
+build added a named database (for example the two `peering_payments` databases) is refused with
+a `StorageError::OutdatedStore` refusal naming every absent database and the upgrade prerequisite:
+keep the relay stopped (ADR 0013 D9) and open the store once for initialization through
+`LmdbBackend::open` with a writable build of the current version so it creates the missing
+databases, then re-run verification. That prerequisite is not `--verify` and not daemon startup:
+`nostreamd --data-dir` does not select LMDB (Postgres is the default), and an LMDB daemon
+startup enqueues `relay.restarted` into the manifest-covered `notification_outbox` before
+serving, which would change the rows verification checks. The refusal also names the alternative for a migration target,
+starting over on a fresh `--target`. The failed verify creates no named database and mutates no
+row; the initialization-only writable open creates only the missing names, and an older build
+ignores extra named databases if rolled back before any new-feature writes. ADR 0011 records the decision and the rollback implications. The
+storage-level refusal is covered by `open_existing_names_missing_newer_databases_and_creates_nothing`
+and the CLI refusal, non-mutation, and post-upgrade success by
+`verify_refuses_an_older_store_missing_newer_databases_with_the_upgrade_prerequisite`.
 
 **The source half cannot run here.** No Postgres, no Docker daemon: the copy was never executed
 end to end in this sandbox, so what the copy does with a live database is the ADR's and the
@@ -331,7 +350,7 @@ sentence rests on the copy's read-only source access, which is
 - **The two tables that do not move.** `event_tags` is a trigger-maintained index the LMDB
   event write keeps instead, and `user_subscriptions` has a TypeScript repository and no Rust
   trait yet. Both are recorded in the manifest as `not_migrated`
-  (`crates/nostream-storage/src/migration.rs:64`) and in
+  (`crates/nostream-storage/src/migration.rs:67`) and in
   `crates/nostream-storage/src/lib.rs:26-33`; the subscription surface is #1036's.
 - **The cutover run itself.** A parallel run, a cutover date and the TypeScript retirement are
   #869's; this page moves a store, not a deployment.

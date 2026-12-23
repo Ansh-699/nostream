@@ -73,7 +73,7 @@ async fn a_workers_change_is_restart_required() {
 }
 
 #[tokio::test]
-async fn a_wot_change_is_hot_reload() {
+async fn a_wot_change_is_restart_required() {
     let server = TestServer::start().await;
     let cookie = server.login().await;
     let response = server
@@ -85,7 +85,7 @@ async fn a_wot_change_is_hot_reload() {
         )
         .await;
     assert_eq!(response.status, 200, "{}", response.text());
-    assert_eq!(response.json()["reload"], "hot-reload");
+    assert_eq!(response.json()["reload"], "restart-required");
 }
 
 #[tokio::test]
@@ -110,6 +110,7 @@ async fn a_list_patch_echoes_one_entry_per_change() {
     assert_eq!(body["ok"], true);
     let changes = body["changes"].as_array().unwrap();
     assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0]["reload"], "restart-required");
     assert_eq!(changes[1]["reload"], "restart-required");
 }
 
@@ -267,6 +268,50 @@ async fn a_non_matching_backup_name_is_refused() {
     }
 }
 
+/// A restore refusal renders the backup's findings escaped: a key carrying a newline stays
+/// inside the decoded message's one physical line (#1473, ADR 0022 D4).
+#[tokio::test]
+async fn a_restore_refusal_escapes_a_newline_bearing_key() {
+    let server = TestServer::start().await;
+    let cookie = server.login().await;
+
+    let filename = "settings.2026-12-12T00-00-00-000Z.yaml";
+    let backups = server.config_dir.join("backups");
+    std::fs::create_dir_all(&backups).unwrap();
+    std::fs::write(
+        backups.join(filename),
+        "eventStore:\n  \"back\\nend\": lmdb\n",
+    )
+    .unwrap();
+
+    let response = server
+        .send_json(
+            "POST",
+            "/admin/settings/restore",
+            &cookie,
+            json!({ "filename": filename }),
+        )
+        .await;
+    assert_eq!(response.status, 400, "{}", response.text());
+    let error = response.json()["error"]
+        .as_str()
+        .expect("the refusal is a string")
+        .to_owned();
+    assert_eq!(error.lines().count(), 1, "one physical line: {error:?}");
+    assert!(
+        error.contains("Backup failed validation: eventStore.back\\nend"),
+        "the key is escaped: {error:?}"
+    );
+    assert!(
+        !error.chars().any(char::is_control),
+        "no raw control character: {error:?}"
+    );
+    assert!(
+        !error.contains("eventStore.back\\\\nend"),
+        "the escape is not doubled: {error:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_save_appends_one_audit_line() {
     let server = TestServer::start().await;
@@ -288,7 +333,7 @@ async fn a_save_appends_one_audit_line() {
     assert!(entry["timestamp"].is_string(), "timestamp first: {entry}");
     assert_eq!(entry["action"], "settings.updated");
     assert_eq!(entry["changes"][0]["path"], "wot.enabled");
-    assert_eq!(entry["changes"][0]["reload"], "hot-reload");
+    assert_eq!(entry["changes"][0]["reload"], "restart-required");
 }
 
 #[tokio::test]
@@ -356,4 +401,177 @@ async fn a_restore_of_a_valid_backup_rewrites_the_settings() {
 
     let settings = server.get_with("/admin/settings", &cookie).await;
     assert_ne!(settings.json()["settings"]["info"]["name"], "Changed");
+}
+
+/// The `settings.changed` rows the outbox holds: claiming drains it, so a case may call this
+/// once and read what a refused write left behind.
+async fn outbox_rows(server: &TestServer) -> Vec<nostream_storage::repositories::OutboxMessage> {
+    server
+        .state
+        .stores()
+        .notification_outbox
+        .claim_batch(50)
+        .await
+        .expect("the outbox")
+}
+
+/// The typed-only fault every test in this file seeds: the walk approves it
+/// (`crates/nostream-config/tests/load.rs` measures the same document) and the typed schema
+/// refuses it at `limits.event.pow.periodMs`.
+#[tokio::test]
+async fn a_settings_patch_is_refused_when_the_value_does_not_fit_the_typed_schema() {
+    let server = TestServer::start().await;
+    let cookie = server.login().await;
+    let path = server.config_dir.join("settings.yaml");
+    let before = std::fs::read(&path).expect("the settings file");
+
+    let response = server
+        .send_json(
+            "PATCH",
+            "/admin/settings",
+            &cookie,
+            json!({ "path": "limits.event.pow.periodMs", "value": 1000.5 }),
+        )
+        .await;
+
+    assert_eq!(response.status, 400, "{}", response.text());
+    // Compared as values, never as bytes: this workspace builds `serde_json` without
+    // `preserve_order`, so the refusal's bytes carry `message` before `path`.
+    assert_eq!(
+        response.json(),
+        json!({
+            "error": "Validation failed",
+            "issues": [{ "path": "limits.event.pow.periodMs", "message": "must be a whole number" }],
+        })
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("the settings file"),
+        before,
+        "the refused patch wrote nothing"
+    );
+    assert!(
+        outbox_rows(&server).await.is_empty(),
+        "a refused write queues no settings.changed row"
+    );
+}
+
+#[tokio::test]
+async fn a_restore_is_refused_when_the_backup_does_not_fit_the_typed_schema() {
+    let server = TestServer::start().await;
+    let cookie = server.login().await;
+
+    let backups = server.config_dir.join("backups");
+    std::fs::create_dir_all(&backups).expect("the backups directory");
+    let name = "settings.2026-12-01T00-00-00-000Z.yaml";
+    std::fs::write(
+        backups.join(name),
+        "limits:\n  event:\n    pow:\n      periodMs: 1000.5\n",
+    )
+    .expect("the backup file");
+
+    let path = server.config_dir.join("settings.yaml");
+    let before = std::fs::read(&path).expect("the settings file");
+    let listed = backup_names(&server);
+
+    let response = server
+        .send_json(
+            "POST",
+            "/admin/settings/restore",
+            &cookie,
+            json!({ "filename": name }),
+        )
+        .await;
+
+    assert_eq!(response.status, 400, "{}", response.text());
+    assert_eq!(
+        response.json(),
+        json!({ "error": "Backup failed validation: limits.event.pow.periodMs" })
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("the settings file"),
+        before,
+        "the refused restore wrote nothing"
+    );
+    assert_eq!(
+        backup_names(&server),
+        listed,
+        "the refused restore copied no backup"
+    );
+}
+
+#[tokio::test]
+async fn the_console_reports_restart_required_on_settings_writes() {
+    let server = TestServer::start().await;
+    let cookie = server.login().await;
+
+    let settings_write = server
+        .send_json(
+            "PATCH",
+            "/admin/settings",
+            &cookie,
+            json!({ "path": "limits.event.pubkey.blacklist", "value": ["02".repeat(32)] }),
+        )
+        .await;
+    assert_eq!(settings_write.status, 200, "{}", settings_write.text());
+    assert_eq!(settings_write.json()["reload"], "restart-required");
+
+    let dashboard_js = server.get("/admin/assets/dashboard.js").await.text();
+    assert!(
+        dashboard_js.contains("const getReloadBehavior = (_path) => 'restart required'"),
+        "dashboard.js getReloadBehavior must report restart required"
+    );
+    assert!(
+        !dashboard_js.contains("Changes will hot reload"),
+        "dashboard.js must not promise hot reload on save"
+    );
+
+    let moderation_js = server.get("/admin/assets/admin-moderation.js").await.text();
+    let script = r#"
+const byId = {};
+const el = (id) => (byId[id] ||= {
+  value: '', textContent: '', innerHTML: '', listeners: {},
+  classList: { set: new Set(), add(c){this.set.add(c)}, remove(c){this.set.delete(c)}, contains(c){return this.set.has(c)} },
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
+});
+for (const id of [
+  'moderation-sync', 'moderation-error', 'moderation-success', 'moderation-ban-pubkey',
+  'moderation-ip', 'moderation-ban-button', 'moderation-unban-button',
+  'moderation-whitelist-ip-button', 'moderation-unwhitelist-ip-button',
+  'moderation-refresh-button', 'moderation-top-pubkeys-body', 'moderation-top-ips-body',
+  'moderation-rate-pubkeys-body', 'moderation-pubkey-blacklist', 'moderation-pubkey-whitelist',
+  'moderation-kind-blacklist', 'moderation-kind-whitelist', 'moderation-bypass-pubkeys',
+  'moderation-bypass-ips',
+]) el(id);
+global.document = { getElementById: (id) => el(id) };
+global.window = { __ADMIN_DASHBOARD__: { pathPrefix: '' } };
+global.CustomEvent = class { constructor(type) { this.type = type; } };
+global.fetch = async (url) => String(url).includes('/moderation/actions')
+  ? { status: 200, ok: true, json: async () => ({ limits: {} }) }
+  : String(url).includes('/moderation/limits')
+    ? { status: 200, ok: true, json: async () => ({ limits: {} }) }
+    : { status: 200, ok: true, json: async () => ({ aggregatesAvailable: false }) };
+eval(process.argv[1]);
+(async () => {
+  byId['moderation-ban-pubkey'].value = '02'.repeat(32);
+  byId['moderation-ban-button'].listeners.click[0]();
+  await new Promise((r) => setTimeout(r, 30));
+  const ok = byId['moderation-success'];
+  if (ok.classList.contains('d-none')) throw new Error('success banner was hidden after load()');
+  if (ok.textContent !== 'Limits saved. Restart the relay to apply changes.') {
+    throw new Error(`unexpected banner: ${ok.textContent}`);
+  }
+})().catch((err) => { console.error(err); process.exit(1); });
+"#;
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .arg(&moderation_js)
+        .output()
+        .expect("run node moderation restart-banner check");
+    assert!(
+        output.status.success(),
+        "node moderation check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

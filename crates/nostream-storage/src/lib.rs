@@ -1,6 +1,7 @@
-//! `nostream-storage` owns the persistence seam: the nine repository traits, the streaming
-//! query surface, the Postgres backend with its embedded migrations, the LMDB backend, the
-//! backend selection and the LMDB environment.
+//! `nostream-storage` owns the persistence seam: the nine capture repository traits plus the
+//! v4 peering payment ledger repository, the streaming query surface, the Postgres backend
+//! with its embedded migrations, the LMDB backend, the backend selection and the LMDB
+//! environment.
 //!
 //! It owns these TypeScript paths from the capture commit
 //! (`242a3001d77149e4d70151ec03060c4ef44a1547`):
@@ -86,7 +87,7 @@ pub const MAX_PAGE_ROWS: u64 = 5_000;
 ///
 /// It is also the ceiling on an **ascending** page, because a backend picks its direction from
 /// whether the filter carries a limit at all — LMDB walks newest-first only when one does
-/// (`lmdb/events.rs:1166`) — so a caller that wants the first rows in time order, rather than
-/// the newest, compares the rows it received against this value to know whether the page was
-/// full.
+/// (`lmdb::events::branch`, setting `descending` from `filter.limit.is_some()`) — so a caller
+/// that wants the first rows in time order, rather than the newest, compares the rows it received
+/// against this value to know whether the page was full.
 pub const DEFAULT_PAGE_ROWS: u64 = 500;

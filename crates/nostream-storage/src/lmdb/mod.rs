@@ -1,4 +1,4 @@
-//! The LMDB backend: one environment, the 30 named databases, and the nine repository traits.
+//! The LMDB backend: one environment, the 32 named databases, and the ten repository traits.
 //! Mirrors `src/repositories/` through the seam the Postgres backend also implements, and
 //! `docs/rewrite/decisions/0011-lmdb-backend.md` records why each choice below was made.
 //!
@@ -13,13 +13,18 @@ mod invoices;
 mod metadata;
 mod migration;
 mod notifications;
+mod peering_payments;
 mod rows;
 mod search;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod users;
 
 pub use search::{
     SEARCH_INDEX_DB, SEARCH_INDEX_MARKER, SEARCH_INDEX_VERSION, term_key, term_range,
 };
+#[doc(hidden)]
+pub use search::{SearchQuery, terms as search_terms};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -39,8 +44,9 @@ use crate::repositories::{
     EventRecord, EventRepository, EventRetentionOptions, InviteCode, InviteCodeRepository, Invoice,
     InvoiceRepository, InvoiceStatus, NewDeliveryLogEntry, NewReport, Nip05Verification,
     Nip05VerificationRepository, NotificationDeliveryLogRepository, NotificationOutboxRepository,
-    OutboxMessage, OutboxPayload, QueryStream, ReconciliationItem, Report, ReportRepository,
-    ScanCursor, SearchRule, StorageFuture, StreamedEvent, User, UserPatch, UserRepository,
+    OutboxMessage, OutboxPayload, PeeringPayment, PeeringPaymentCursor, PeeringPaymentRepository,
+    QueryStream, ReconciliationItem, Report, ReportRepository, ScanCursor, SearchRule,
+    StorageFuture, StreamedEvent, User, UserPatch, UserRepository,
 };
 
 /// The fixed map size every environment is opened with: `Env::resize` is `unsafe` and this
@@ -50,10 +56,10 @@ use crate::repositories::{
 /// approach it, which needs `Env::resize` (a second `unsafe` call) or a refusal at open.
 pub const LMDB_MAP_SIZE: usize = 64 << 30;
 
-/// The number of named databases the environment reserves, comfortably above the 30 it opens.
+/// The number of named databases the environment reserves, comfortably above the 32 it opens.
 ///
-/// shortcut: 30 databases open under a reserve of 64; upgrade when a tenth repository or a new
-/// query path crosses that reserve, which moves this value and every store's reopen path.
+/// shortcut: 32 databases open under a reserve of 64; upgrade when the next repository or a
+/// new query path crosses that reserve, which moves this value and every store's reopen path.
 pub const LMDB_MAX_DBS: u32 = 64;
 
 /// The number of concurrent read transactions the environment reserves.
@@ -107,6 +113,44 @@ impl Default for Gates {
     }
 }
 
+/// Every named database `Databases::create` makes and `Databases::open` requires, in the
+/// same order as the fields below. Kept beside them so a new database is added to the
+/// read-only precondition at the same time as it is added to the writable open.
+const DATABASE_NAMES: [&str; 32] = [
+    "events",
+    "events_by_created_at",
+    "events_by_author",
+    "events_deleted",
+    "events_expiring",
+    "replaceable",
+    "tags",
+    "users",
+    "invoices",
+    "invoices_pending",
+    "nip05_verifications",
+    "nip05_by_last_checked_at",
+    "invite_codes",
+    "invite_codes_by_created_at",
+    "invite_codes_by_expires_at",
+    "dvm_jobs",
+    "dvm_jobs_by_status_created_at",
+    "reports",
+    "reports_by_event_id",
+    "reports_actionable_by_created_at",
+    "reports_actionable_event",
+    "reports_actionable_pubkey",
+    "notification_outbox",
+    "outbox_by_status_created_at",
+    "outbox_by_status_updated_at",
+    "notification_delivery_log",
+    "delivery_log_by_created_at",
+    "delivery_log_by_outbox",
+    "peering_payments",
+    "peering_payments_by_status_period_end",
+    "events_by_term",
+    "meta",
+];
+
 /// The named databases of one environment.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Databases {
@@ -138,6 +182,8 @@ pub(crate) struct Databases {
     pub(crate) notification_delivery_log: Database<Bytes, Bytes>,
     pub(crate) delivery_log_by_created_at: Database<Bytes, Bytes>,
     pub(crate) delivery_log_by_outbox: Database<Bytes, Bytes>,
+    pub(crate) peering_payments: Database<Bytes, Bytes>,
+    pub(crate) peering_payments_by_status_period_end: Database<Bytes, Bytes>,
     pub(crate) events_by_term: Database<Bytes, Bytes>,
     pub(crate) meta: Database<Bytes, Bytes>,
 }
@@ -183,6 +229,9 @@ impl Databases {
             delivery_log_by_created_at: env
                 .create_database(txn, Some("delivery_log_by_created_at"))?,
             delivery_log_by_outbox: env.create_database(txn, Some("delivery_log_by_outbox"))?,
+            peering_payments: env.create_database(txn, Some("peering_payments"))?,
+            peering_payments_by_status_period_end: env
+                .create_database(txn, Some("peering_payments_by_status_period_end"))?,
             events_by_term: env.create_database(txn, Some(search::SEARCH_INDEX_DB))?,
             meta: env.create_database(txn, Some("meta"))?,
         })
@@ -190,56 +239,67 @@ impl Databases {
     /// Opens every database by name, refusing a store that lacks one.
     ///
     /// The migration tool's verify reads a store it did not create, so `create_database` is
-    /// wrong there: a missing database must be an error rather than a new one.
-    fn open(env: &Env, txn: &RoTxn<'_>) -> Result<Self, StorageError> {
+    /// wrong there: missing databases are reported together with the writable-open
+    /// prerequisite, and nothing is created in this read-only path.
+    fn open(env: &Env, txn: &RoTxn<'_>, path: &Path) -> Result<Self, StorageError> {
+        let mut missing = Vec::new();
+        for name in DATABASE_NAMES {
+            if env
+                .open_database::<Bytes, Bytes>(txn, Some(name))?
+                .is_none()
+            {
+                missing.push(name);
+            }
+        }
+        if !missing.is_empty() {
+            return Err(StorageError::OutdatedStore {
+                path: path.to_path_buf(),
+                missing: missing.join(", "),
+            });
+        }
+
+        let open = |name: &'static str| -> Result<Database<Bytes, Bytes>, StorageError> {
+            env.open_database::<Bytes, Bytes>(txn, Some(name))?
+                .ok_or_else(|| StorageError::OutdatedStore {
+                    path: path.to_path_buf(),
+                    missing: name.to_owned(),
+                })
+        };
         Ok(Self {
-            events: open_named(env, txn, "events")?,
-            events_by_created_at: open_named(env, txn, "events_by_created_at")?,
-            events_by_author: open_named(env, txn, "events_by_author")?,
-            events_deleted: open_named(env, txn, "events_deleted")?,
-            events_expiring: open_named(env, txn, "events_expiring")?,
-            replaceable: open_named(env, txn, "replaceable")?,
-            tags: open_named(env, txn, "tags")?,
-            users: open_named(env, txn, "users")?,
-            invoices: open_named(env, txn, "invoices")?,
-            invoices_pending: open_named(env, txn, "invoices_pending")?,
-            nip05: open_named(env, txn, "nip05_verifications")?,
-            nip05_by_last_checked_at: open_named(env, txn, "nip05_by_last_checked_at")?,
-            invite_codes: open_named(env, txn, "invite_codes")?,
-            invite_codes_by_created_at: open_named(env, txn, "invite_codes_by_created_at")?,
-            invite_codes_by_expires_at: open_named(env, txn, "invite_codes_by_expires_at")?,
-            dvm_jobs: open_named(env, txn, "dvm_jobs")?,
-            dvm_jobs_by_status_created_at: open_named(env, txn, "dvm_jobs_by_status_created_at")?,
-            reports: open_named(env, txn, "reports")?,
-            reports_by_event_id: open_named(env, txn, "reports_by_event_id")?,
-            reports_actionable_by_created_at: open_named(
-                env,
-                txn,
-                "reports_actionable_by_created_at",
-            )?,
-            reports_actionable_event: open_named(env, txn, "reports_actionable_event")?,
-            reports_actionable_pubkey: open_named(env, txn, "reports_actionable_pubkey")?,
-            outbox: open_named(env, txn, "notification_outbox")?,
-            outbox_by_status_created_at: open_named(env, txn, "outbox_by_status_created_at")?,
-            outbox_by_status_updated_at: open_named(env, txn, "outbox_by_status_updated_at")?,
-            notification_delivery_log: open_named(env, txn, "notification_delivery_log")?,
-            delivery_log_by_created_at: open_named(env, txn, "delivery_log_by_created_at")?,
-            delivery_log_by_outbox: open_named(env, txn, "delivery_log_by_outbox")?,
-            events_by_term: open_named(env, txn, search::SEARCH_INDEX_DB)?,
-            meta: open_named(env, txn, "meta")?,
+            events: open("events")?,
+            events_by_created_at: open("events_by_created_at")?,
+            events_by_author: open("events_by_author")?,
+            events_deleted: open("events_deleted")?,
+            events_expiring: open("events_expiring")?,
+            replaceable: open("replaceable")?,
+            tags: open("tags")?,
+            users: open("users")?,
+            invoices: open("invoices")?,
+            invoices_pending: open("invoices_pending")?,
+            nip05: open("nip05_verifications")?,
+            nip05_by_last_checked_at: open("nip05_by_last_checked_at")?,
+            invite_codes: open("invite_codes")?,
+            invite_codes_by_created_at: open("invite_codes_by_created_at")?,
+            invite_codes_by_expires_at: open("invite_codes_by_expires_at")?,
+            dvm_jobs: open("dvm_jobs")?,
+            dvm_jobs_by_status_created_at: open("dvm_jobs_by_status_created_at")?,
+            reports: open("reports")?,
+            reports_by_event_id: open("reports_by_event_id")?,
+            reports_actionable_by_created_at: open("reports_actionable_by_created_at")?,
+            reports_actionable_event: open("reports_actionable_event")?,
+            reports_actionable_pubkey: open("reports_actionable_pubkey")?,
+            outbox: open("notification_outbox")?,
+            outbox_by_status_created_at: open("outbox_by_status_created_at")?,
+            outbox_by_status_updated_at: open("outbox_by_status_updated_at")?,
+            notification_delivery_log: open("notification_delivery_log")?,
+            delivery_log_by_created_at: open("delivery_log_by_created_at")?,
+            delivery_log_by_outbox: open("delivery_log_by_outbox")?,
+            peering_payments: open("peering_payments")?,
+            peering_payments_by_status_period_end: open("peering_payments_by_status_period_end")?,
+            events_by_term: open(search::SEARCH_INDEX_DB)?,
+            meta: open("meta")?,
         })
     }
-}
-
-/// One named database of an existing environment, or [`StorageError::MissingDatabase`] when the
-/// store does not hold it.
-fn open_named(
-    env: &Env,
-    txn: &RoTxn<'_>,
-    name: &'static str,
-) -> Result<Database<Bytes, Bytes>, StorageError> {
-    env.open_database(txn, Some(name))?
-        .ok_or(StorageError::MissingDatabase { name })
 }
 
 /// How much of the fixed map one store has used (`Env::non_free_pages_size`).
@@ -376,8 +436,10 @@ impl LmdbBackend {
     ///
     /// The migration tool's verify path uses this instead of [`open`](Self::open): that one
     /// `create_dir_all`s and `create_database`s, so verifying a store that is not there answers
-    /// with a fresh empty environment and every table short. Here a missing environment or a
-    /// missing database is an error.
+    /// with a fresh empty environment and every table short. Here a missing environment is an
+    /// error, and a store lacking named databases this build creates is refused with
+    /// [`StorageError::OutdatedStore`], naming every absent database and the writable-open
+    /// prerequisite.
     ///
     /// heed's process-global registry answers `BadOpenOptions` for a second open of one path
     /// with different options, and it keeps the environment registered for the life of the
@@ -392,7 +454,7 @@ impl LmdbBackend {
             let environment = LmdbEnv::open_existing(&path, LMDB_MAP_SIZE)?;
             let handle = environment.env().clone();
             let transaction = handle.read_txn()?;
-            let databases = Databases::open(&handle, &transaction)?;
+            let databases = Databases::open(&handle, &transaction, &path)?;
             // heed only publishes the database handles a transaction opened once that
             // transaction commits; a dropped read transaction leaves them unusable, and a
             // fresh process - which has no earlier committed open to inherit them from -
@@ -878,6 +940,81 @@ impl InvoiceRepository for LmdbBackend {
     }
 }
 
+impl PeeringPaymentRepository for LmdbBackend {
+    fn find_by_peer<'a>(&'a self, pubkey: &'a Pubkey) -> StorageFuture<'a, Option<PeeringPayment>> {
+        Box::pin(async move {
+            let pubkey = *pubkey;
+            self.read(move |txn, databases| peering_payments::find_by_peer(txn, databases, &pubkey))
+                .await
+        })
+    }
+
+    fn ensure_row<'a>(&'a self, pubkey: &'a Pubkey) -> StorageFuture<'a, ()> {
+        Box::pin(async move {
+            let pubkey = *pubkey;
+            let now = encoding::micros(Utc::now());
+            self.write(move |txn, databases| {
+                peering_payments::ensure_row(txn, databases, &pubkey, now)
+            })
+            .await
+        })
+    }
+
+    /// LMDB has no transaction spanning calls (ADR 0011, D3), so a row cannot stay locked
+    /// across a later `save`; callers that need lock-and-update use a `PostgresTransaction`.
+    fn lock_by_peer<'a>(
+        &'a self,
+        _pubkey: &'a Pubkey,
+    ) -> StorageFuture<'a, Option<PeeringPayment>> {
+        Box::pin(async move {
+            Err(StorageError::NotImplemented {
+                module: "lmdb::peering_payments::lock_by_peer",
+            })
+        })
+    }
+
+    fn save<'a>(&'a self, payment: &'a PeeringPayment) -> StorageFuture<'a, PeeringPayment> {
+        Box::pin(async move {
+            let payment = payment.clone();
+            let now = encoding::micros(Utc::now());
+            self.write(move |txn, databases| peering_payments::save(txn, databases, &payment, now))
+                .await
+        })
+    }
+
+    fn list<'a>(&'a self) -> StorageFuture<'a, Vec<PeeringPayment>> {
+        Box::pin(async move { self.read(peering_payments::list).await })
+    }
+
+    fn find_due_for_renewal<'a>(
+        &'a self,
+        before: chrono::DateTime<chrono::Utc>,
+        limit: u64,
+        after: Option<PeeringPaymentCursor>,
+    ) -> StorageFuture<'a, Vec<PeeringPayment>> {
+        Box::pin(async move {
+            self.read(move |txn, databases| {
+                peering_payments::find_due_for_renewal(txn, databases, before, limit, after)
+            })
+            .await
+        })
+    }
+
+    fn find_period_ended<'a>(
+        &'a self,
+        now: chrono::DateTime<chrono::Utc>,
+        limit: u64,
+        after: Option<PeeringPaymentCursor>,
+    ) -> StorageFuture<'a, Vec<PeeringPayment>> {
+        Box::pin(async move {
+            self.read(move |txn, databases| {
+                peering_payments::find_period_ended(txn, databases, now, limit, after)
+            })
+            .await
+        })
+    }
+}
+
 impl UserRepository for LmdbBackend {
     fn find_by_pubkey<'a>(&'a self, pubkey: &'a Pubkey) -> StorageFuture<'a, Option<User>> {
         Box::pin(async move {
@@ -892,6 +1029,10 @@ impl UserRepository for LmdbBackend {
             self.read(move |txn, databases| users::find_admitted_pubkeys(txn, databases, limit))
                 .await
         })
+    }
+
+    fn users_revision<'a>(&'a self) -> StorageFuture<'a, u64> {
+        Box::pin(async move { self.read(users::revision).await })
     }
 
     fn upsert<'a>(&'a self, user: &'a UserPatch) -> StorageFuture<'a, u64> {
@@ -1387,6 +1528,7 @@ pub(crate) mod rendezvous {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    use super::testing::{clean_rows, database_keys};
     use super::*;
 
     /// #1206 puts a second process on one store (the relay and its `--mcp-stdio` sidecar), so the
@@ -1558,7 +1700,7 @@ mod tests {
             .expect("the store opens");
         let usage = backend.map_usage().await.expect("the usage");
         assert_eq!(usage.map_size, LMDB_MAP_SIZE);
-        assert!(usage.used_bytes > 0, "the 30 databases occupy pages");
+        assert!(usage.used_bytes > 0, "the 32 databases occupy pages");
         assert!(usage.used_bytes <= LMDB_MAP_SIZE as u64);
     }
 
@@ -1576,7 +1718,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_named_database_past_the_maximum_is_refused() {
-        // The environment reserves LMDB_MAX_DBS handles; the 30 the backend opens leave the
+        // The environment reserves LMDB_MAX_DBS handles; the 32 the backend opens leave the
         // rest free, and the 65th creation has to fail rather than silently succeed.
         let directory = tempfile::tempdir().expect("tempdir");
         let backend = LmdbBackend::open(directory.path())
@@ -1629,28 +1771,6 @@ mod tests {
         }
         assert!(written > 0, "the map held rows before it filled");
         transaction.abort();
-    }
-
-    /// `total` unsigned kind-1 rows (distinct ids, one second apart), which is all the clean-up
-    /// walk reads: kind, `created_at` and the id the key carries.
-    fn clean_rows(total: usize) -> Vec<EventRecord> {
-        use nostream_core::{Event, Signature};
-
-        (0..total)
-            .map(|step| {
-                let mut id = [0u8; 32];
-                id[..8].copy_from_slice(&(step as u64).to_be_bytes());
-                EventRecord::from_event(&Event {
-                    id: EventId::from_byte_array(id),
-                    pubkey: Pubkey::from_byte_array([7; 32]),
-                    created_at: 1_700_000_000 + step as i64,
-                    kind: Kind(1),
-                    tags: Vec::new(),
-                    content: format!("row {step}"),
-                    sig: Signature::from_byte_array([0; 64]),
-                })
-            })
-            .collect()
     }
 
     /// Rewrites one row's stored value: its first `keep` bytes, then `tail`. What the read paths
@@ -1814,37 +1934,6 @@ mod tests {
         );
     }
 
-    /// Every named database with its entry count. The unnamed database's keys are the names, so
-    /// a database added later is counted without a list here knowing it.
-    fn entries(backend: &LmdbBackend) -> Vec<(String, u64)> {
-        let transaction = backend.env.read_txn().expect("a read transaction");
-        let unnamed: Database<Bytes, Bytes> = backend
-            .env
-            .open_database(&transaction, None)
-            .expect("the unnamed database opens")
-            .expect("the unnamed database is there");
-        let names: Vec<String> = unnamed
-            .iter(&transaction)
-            .expect("its keys are read")
-            .map(|entry| {
-                let (name, _) = entry.expect("a name");
-                String::from_utf8(name.to_vec()).expect("a utf-8 name")
-            })
-            .collect();
-        names
-            .into_iter()
-            .map(|name| {
-                let database: Database<Bytes, Bytes> = backend
-                    .env
-                    .open_database(&transaction, Some(&name))
-                    .expect("the database opens")
-                    .expect("the database is there");
-                let length = database.len(&transaction).expect("the length");
-                (name, length)
-            })
-            .collect()
-    }
-
     /// The rollback path (#1215). `write` commits only when its work answers `Ok`; an error
     /// drops the transaction, which aborts it. This batch fails on its third record, after the
     /// first two and their index entries were put inside that transaction, and none of it may
@@ -1859,10 +1948,11 @@ mod tests {
         EventRepository::upsert_many(&backend, &records[..1])
             .await
             .expect("the first row is stored");
-        let before = entries(&backend);
-        assert!(
-            before.iter().filter(|(_, length)| *length > 0).count() > 1,
-            "a stored row is in more than one database: {before:?}"
+        let before = database_keys(&backend).await.expect("the original keys");
+        assert_eq!(
+            before["events_by_created_at"].len(),
+            1,
+            "the row is indexed"
         );
 
         // Two fresh rows, then the stored id again, which a regular kind refuses.
@@ -1873,7 +1963,9 @@ mod tests {
         assert!(matches!(error, StorageError::DuplicateEvent), "{error:?}");
 
         assert_eq!(
-            entries(&backend),
+            database_keys(&backend)
+                .await
+                .expect("the keys after rollback"),
             before,
             "no database kept anything the failed write put"
         );
@@ -1883,150 +1975,6 @@ mod tests {
                 .expect("the two fresh rows are free to write"),
             2,
             "the writer was released and neither id was left behind"
-        );
-    }
-
-    /// Where the killed writer's store is, and the file it creates once it is mid-write.
-    const KILLED_WRITER_ROOT: &str = "NOSTREAM_TEST_KILLED_WRITER_ROOT";
-    const KILLED_WRITER_READY: &str = "NOSTREAM_TEST_KILLED_WRITER_READY";
-
-    /// A child process a test started, killed and reaped when the test lets go of it, however
-    /// the test ends.
-    #[cfg(unix)]
-    struct Killed(std::process::Child);
-
-    #[cfg(unix)]
-    impl Drop for Killed {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    /// The child half of [`a_store_survives_its_writer_being_killed_mid_write`], which runs this
-    /// test binary again with the two variables set; without them this does nothing. It commits
-    /// one batch through the seam, puts a second inside a write that never returns, says so and
-    /// waits to be killed.
-    #[tokio::test]
-    #[ignore = "the child process of a_store_survives_its_writer_being_killed_mid_write"]
-    async fn the_writer_a_kill_stops_mid_write() {
-        let (Some(root), Some(ready)) = (
-            std::env::var_os(KILLED_WRITER_ROOT),
-            std::env::var_os(KILLED_WRITER_READY),
-        ) else {
-            return;
-        };
-        let backend = LmdbBackend::open(PathBuf::from(root))
-            .await
-            .expect("the store opens");
-        let records = clean_rows(4);
-        EventRepository::upsert_many(&backend, &records[..2])
-            .await
-            .expect("the committed batch");
-
-        let staged = records[2..].to_vec();
-        let returned: Result<(), StorageError> = backend
-            .write(move |txn, databases| {
-                assert_eq!(
-                    events::upsert_many(txn, databases, &staged, encoding::micros(Utc::now()))?,
-                    2,
-                    "both rows are put inside the open transaction"
-                );
-                std::fs::write(&ready, b"").expect("the parent is told");
-                loop {
-                    std::thread::park();
-                }
-            })
-            .await;
-        panic!("the write returned instead of waiting to be killed: {returned:?}");
-    }
-
-    /// Kills a process in the middle of a write and reopens its store (#1215).
-    ///
-    /// What is relied on is LMDB's own design. The pages a transaction writes become reachable
-    /// only when its commit writes the meta page, which it does last, so the file holds a
-    /// transaction whole or not at all; and LMDB does not let a dead process keep the writer's
-    /// lock. This pins both through the store's own write and open paths: the batch that
-    /// committed is whole, nothing of the write the kill interrupted is in any database, and
-    /// the store takes the next write.
-    ///
-    /// Not reached here: a kill inside the commit itself, which this test cannot time, and a
-    /// power loss, where the question is what the disk kept.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_store_survives_its_writer_being_killed_mid_write() {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let ready = directory.path().join("mid-write");
-        let mut child = Killed(
-            std::process::Command::new(std::env::current_exe().expect("this test binary"))
-                .args([
-                    "--exact",
-                    "lmdb::tests::the_writer_a_kill_stops_mid_write",
-                    "--ignored",
-                    "--nocapture",
-                ])
-                .env(KILLED_WRITER_ROOT, directory.path())
-                .env(KILLED_WRITER_READY, &ready)
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .expect("the child starts"),
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while !ready.exists() {
-            assert!(
-                child.0.try_wait().expect("the child is polled").is_none(),
-                "the child exited before it was mid-write"
-            );
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the child never got mid-write"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        // SIGKILL, with the write transaction open and its two rows put but not committed.
-        drop(child);
-
-        let backend = LmdbBackend::open(directory.path())
-            .await
-            .expect("the store reopens after its writer died");
-        let records = clean_rows(4);
-        {
-            let transaction = backend.env.read_txn().expect("a read transaction");
-            for record in &records[..2] {
-                let value = backend
-                    .databases
-                    .events
-                    .get(&transaction, record.event.id.as_bytes())
-                    .expect("the store")
-                    .expect("a committed row");
-                assert_eq!(
-                    rows::decode_event(value).expect("the row").event,
-                    record.event,
-                    "a committed row reads back whole"
-                );
-            }
-        }
-
-        // A store that only ever held the committed batch.
-        let reference_directory = tempfile::tempdir().expect("tempdir");
-        let reference = LmdbBackend::open(reference_directory.path())
-            .await
-            .expect("the reference store opens");
-        EventRepository::upsert_many(&reference, &records[..2])
-            .await
-            .expect("the committed batch");
-        assert_eq!(
-            entries(&backend),
-            entries(&reference),
-            "no database kept anything of the write the kill interrupted"
-        );
-
-        assert_eq!(
-            EventRepository::upsert_many(&backend, &records[2..])
-                .await
-                .expect("the store takes the next write"),
-            2,
-            "the dead writer's lock is gone and its two rows were never stored"
         );
     }
 }

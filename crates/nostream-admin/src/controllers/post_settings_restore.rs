@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::StatusCode;
+use nostream_storage::error::EscapedStr;
 
 use crate::controllers::admin_auth_middleware::Session;
 use crate::controllers::admin_json_body_middleware::{JsonBody, invalid_request, restore_filename};
@@ -27,14 +28,21 @@ pub async fn handle(
         return Ok(invalid_request());
     };
 
-    // The restored document replaces the user file, so it takes the settings write lock.
-    let _guard = state.lock_settings().await;
+    // The restored document replaces the user file, so it is a settings write. It queues no
+    // `settings.changed` row, as the capture's controller queues none.
+    state
+        .write(move |state| (None, restore_locked(state, &filename, &client.address)))
+        .await?
+}
+
+/// The restore's file steps, in [`AdminState::write`] (#1214).
+fn restore_locked(state: &AdminState, filename: &str, remote_address: &str) -> HandlerResult {
     let defaults = state.defaults_document()?;
 
     match nostream_config::store::restore_backup(
         state.paths(),
         &defaults,
-        &filename,
+        filename,
         state.now_utc(),
     ) {
         Ok(_) => {
@@ -42,12 +50,12 @@ pub async fn handle(
                 "timestamp": crate::state::iso8601(state.clock().now_ms()),
                 "action": "settings.restored",
                 "filename": filename,
-                "remoteAddress": client.address,
+                "remoteAddress": remote_address,
             }));
             crate::controllers::post_login::record_audit(
-                &state,
+                state,
                 "settings.restored",
-                &client.address,
+                remote_address,
                 None,
             );
             Ok(json_response(
@@ -55,6 +63,12 @@ pub async fn handle(
                 &serde_json::json!({ "ok": true, "filename": filename }),
             ))
         }
-        Err(error) => Ok(error_message(StatusCode::BAD_REQUEST, &error.to_string())),
+        // The refusal is the rendered `ConfigError` escaped once here, its only writer: the
+        // joined paths carry operator keys, and a newline in one must not survive the decode
+        // (`ConfigError`'s `Display` stays verbatim, ADR 0022 D4, #1473).
+        Err(error) => Ok(error_message(
+            StatusCode::BAD_REQUEST,
+            &EscapedStr(&error.to_string()).to_string(),
+        )),
     }
 }
