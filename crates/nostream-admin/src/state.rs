@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,13 +18,14 @@ use nostream_config::{
 use nostream_core::Clock;
 use nostream_core::nip05::Nip05Fetch;
 use nostream_core::random::{RandomSource, SystemRandom};
-use nostream_relay::limits::{RateLimitConfig, RateLimiter, strategy_from_settings};
+use nostream_relay::limits::{Limiter, RateLimitConfig, RateLimiter, strategy_from_settings};
 use nostream_services::{HttpClient, ServiceStores};
+use nostream_storage::error::EscapedStr;
 use nostream_storage::repositories::EventPurgeCounts;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::AdminError;
+use crate::error::{AdminError, EscapedAdminError};
 
 /// The heartbeat TTL every monitored row is judged against (`ADMIN_OPS_HEARTBEAT_TTL_SECONDS`,
 /// `src/utils/admin-ops-store.ts:9`).
@@ -36,14 +38,24 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(45_000);
 /// The stored admin audit entries (`MAX_ADMIN_AUDIT_ENTRIES`).
 pub const MAX_AUDIT_ENTRIES: usize = 2_000;
 
-/// How many appends run between compactions, so the file holds at most
-/// `MAX_AUDIT_ENTRIES + AUDIT_COMPACT_EVERY` lines. One append is one `write`; the read and
-/// rewrite that keep the cap happen once per this many appends, not once per request.
+/// How many entries the file gains between compactions: the append that brings it to 4,000
+/// compacts it to the newest `MAX_AUDIT_ENTRIES`, so with one writer, while compactions succeed,
+/// the file never holds more than 4,000 entries.
 pub const AUDIT_COMPACT_EVERY: usize = 2_000;
+
+/// How many staging file names one compaction tries before it fails.
+pub const AUDIT_STAGING_ATTEMPTS: u64 = 5;
 
 /// How many logins may hold a scrypt verification at once. The work runs on the blocking
 /// pool, so a burst queues here rather than taking every runtime worker.
 pub const MAX_CONCURRENT_LOGIN_VERIFICATIONS: usize = 4;
+
+/// How long a login may wait for a verification permit before it is refused (D24). The bound
+/// caps the wait, not an attempt: it sits below one release-profile verification (3.31–3.46 s)
+/// and above one dev (1.77 s) verification, about two test-profile (1.5 s) ones, so a burst
+/// that frees a permit inside the bound still signs in and a deeper queue is answered rather
+/// than left to wait.
+pub const LOGIN_VERIFICATION_WAIT: Duration = Duration::from_secs(3);
 
 /// The outbox event type a settings write enqueues (`OperatorNotificationEventType.SETTINGS_CHANGED`).
 pub const SETTINGS_CHANGED: &str = "settings.changed";
@@ -115,17 +127,21 @@ pub struct AdminRuntime {
     /// The last purge this process ran, beside the heartbeats and the probe ring (D3).
     maintenance: Mutex<Option<MaintenanceRun>>,
     probe: Mutex<ProbeState>,
-    /// Appends since the last compaction.
-    audit: Mutex<usize>,
+    /// `None` until an append counts the file.
+    audit: Mutex<Option<AuditFile>>,
     /// The login verification permits (D15).
     login_verifications: Arc<tokio::sync::Semaphore>,
     /// The shared limiter (`nostream_relay::limits`), chosen by
     /// `limits.rateLimiter.strategy` and rebuilt when that setting changes (D14).
     limiter: Mutex<LimiterSlot>,
-    /// The write lock every settings-mutating route holds across its read → change →
-    /// validate → write → audit sequence. The capture's Express handler runs that sequence
-    /// synchronously, so two requests cannot interleave; axum runs them concurrently, so
-    /// this is what keeps a concurrent save from overwriting another.
+    /// The last operator fit rendering [`AdminState::settings`] logged (V22). A
+    /// last-rendering cell, not a set: `settings()` runs per request (D8), so this is what
+    /// keeps one non-fitting document from warning on every admin request.
+    fit_log: Mutex<Option<String>>,
+    /// The write lock [`AdminState::write`] holds across a settings-mutating route's read →
+    /// change → validate → write → audit sequence. The capture's Express handler runs that
+    /// sequence synchronously, so two requests cannot interleave; axum runs them
+    /// concurrently, so this is what keeps a concurrent save from overwriting another.
     settings_write: tokio::sync::Mutex<()>,
 }
 
@@ -135,20 +151,28 @@ impl Default for AdminRuntime {
             heartbeats: Mutex::new(HashMap::new()),
             maintenance: Mutex::new(None),
             probe: Mutex::new(ProbeState::default()),
-            audit: Mutex::new(0),
+            audit: Mutex::new(None),
             login_verifications: Arc::new(tokio::sync::Semaphore::new(
                 MAX_CONCURRENT_LOGIN_VERIFICATIONS,
             )),
             limiter: Mutex::new(LimiterSlot::default()),
+            fit_log: Mutex::new(None),
             settings_write: tokio::sync::Mutex::new(()),
         }
     }
 }
 
+/// The audit file's entries and length as this process last left it.
+#[derive(Debug, Clone, Copy)]
+struct AuditFile {
+    entries: usize,
+    len: u64,
+}
+
 /// The shared limiter and the strategy it was built for, so a settings change swaps it.
 #[derive(Debug, Default)]
 struct LimiterSlot {
-    limiter: Option<RateLimiter>,
+    limiter: Option<Arc<dyn Limiter>>,
 }
 
 impl std::fmt::Debug for AdminState {
@@ -161,6 +185,10 @@ impl std::fmt::Debug for AdminState {
             .finish_non_exhaustive()
     }
 }
+
+/// The login password verifier: `verify_admin_password_hash` in production, a double in the
+/// login pool's tests (D26).
+pub type LoginVerifier = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 /// What the composition root hands [`AdminState::new`].
 pub struct AdminStateConfig {
@@ -177,6 +205,12 @@ pub struct AdminStateConfig {
     pub http: Arc<dyn HttpClient>,
     /// The NIP-05 fetch seam (`nostream_core::nip05::verify`).
     pub fetch: Arc<dyn Nip05Fetch>,
+    /// A limiter to run instead of the one `limits.rateLimiter.strategy` builds, which is how
+    /// a store whose `hit` fails is exercised. Production passes `None`.
+    pub limiter: Option<Arc<dyn Limiter>>,
+    /// A password verifier to run instead of scrypt, which is how the wait bound is exercised.
+    /// Production passes `None`, which verifies with `verify_admin_password_hash`.
+    pub login_verifier: Option<LoginVerifier>,
     /// The one clock; `TestClock` in the admin's tests.
     pub clock: Arc<dyn Clock>,
     /// The Grafana link settings the page template carries (Value 44), resolved from the
@@ -197,6 +231,18 @@ pub struct AdminStateConfig {
     /// `<prefix>/metrics` unregistered, so it answers the router's `404` (ADR 0021,
     /// decision 2).
     pub metrics: Option<Arc<PrometheusMetrics>>,
+}
+
+/// What one pooled password verification answered (D26).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginVerification {
+    /// The password matched the stored hash.
+    Verified,
+    /// The password did not match: a wrong password, a malformed hash, a panicked verification,
+    /// or a closed pool. The login answers `401`.
+    Failed,
+    /// No permit arrived within [`LOGIN_VERIFICATION_WAIT`]. The login answers `503`.
+    Unavailable,
 }
 
 /// The scrape endpoint's composition: the bearer token it accepts and the counters it renders.
@@ -248,6 +294,7 @@ pub struct AdminState {
     stores: Arc<ServiceStores>,
     http: Arc<dyn HttpClient>,
     fetch: Arc<dyn Nip05Fetch>,
+    login_verifier: LoginVerifier,
     clock: Arc<dyn Clock>,
     random: Arc<dyn RandomSource>,
     runtime: AdminRuntime,
@@ -270,6 +317,16 @@ impl AdminState {
     /// Builds the state with an explicit randomness source.
     pub fn with_random(config: AdminStateConfig, random: Arc<dyn RandomSource>) -> Self {
         let started_ms = config.clock.now_ms();
+        let runtime = AdminRuntime {
+            limiter: Mutex::new(LimiterSlot {
+                limiter: config.limiter,
+            }),
+            ..AdminRuntime::default()
+        };
+        let login_verifier: LoginVerifier = match config.login_verifier {
+            Some(verifier) => verifier,
+            None => Arc::new(crate::utils::password::verify_admin_password_hash),
+        };
         Self {
             paths: config.paths,
             resources_root: config.resources_root,
@@ -277,9 +334,10 @@ impl AdminState {
             stores: config.stores,
             http: config.http,
             fetch: config.fetch,
+            login_verifier,
             clock: config.clock,
             random,
-            runtime: AdminRuntime::default(),
+            runtime,
             started_ms,
             grafana: config.grafana,
             metrics_interval: config.metrics_interval,
@@ -376,10 +434,36 @@ impl AdminState {
         &self.runtime
     }
 
-    /// The settings write lock. Held for a whole write route's read → change → validate →
-    /// write → audit sequence, so two saves cannot lose one another's change.
-    pub async fn lock_settings(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.runtime.settings_write.lock().await
+    /// Runs one settings write whole. It takes the settings write lock, so two saves cannot
+    /// lose one another's change, runs `work` (a route's read → change → validate → write →
+    /// audit steps) on the blocking pool, so a slow disk stalls this request and not the
+    /// runtime thread every other request shares (#1214), and enqueues the
+    /// `settings.changed` payload `work` returns for a change it saved.
+    ///
+    /// All of that happens in a task of its own, not in the caller's future. A request's
+    /// future is dropped when its client goes away and a started blocking closure is not, so
+    /// a lock held by the request would be released under a save that is still running, and
+    /// the row that save owes would never be enqueued.
+    pub async fn write<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&AdminState) -> (Option<serde_json::Value>, T) + Send + 'static,
+    ) -> Result<T, AdminError> {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let _guard = state.runtime.settings_write.lock().await;
+            let files = Arc::clone(&state);
+            let (payload, out) = tokio::task::spawn_blocking(move || work(&files))
+                .await
+                .map_err(|error| {
+                    AdminError::Internal(format!("a blocking admin task failed: {error}"))
+                })?;
+            if let Some(payload) = payload {
+                state.enqueue_settings_changed(payload).await;
+            }
+            Ok::<T, AdminError>(out)
+        })
+        .await
+        .map_err(|error| AdminError::Internal(format!("an admin write task failed: {error}")))?
     }
 
     /// The admin audit file: `<config>/admin-audit.jsonl` (D9).
@@ -404,16 +488,39 @@ impl AdminState {
     }
 
     /// The merged, validated settings, read per request (D8).
+    ///
+    /// This read blocks the caller's thread, and it is left that way on purpose: every
+    /// handler reads the settings, from two small files the page cache holds, and the write
+    /// routes that do far more file work run it in [`write`](Self::write) (#1214).
+    ///
+    /// When the operator's document does not fit the typed schema the shipped defaults serve
+    /// instead, and the operator's own finding is logged once per rendering: the line says
+    /// which document is at fault, and that the defaults are what the surface is reading
+    /// (#1473, V21/V22).
     pub fn settings(&self) -> Result<Settings, AdminError> {
         let defaults = self.defaults_document()?;
         let user = self.user_document()?;
         let merged = merge(&defaults, &user);
-        log_issues(&validate_merged(&merged, &defaults));
-        if let Ok(settings) = fit(&merged, &defaults) {
-            return Ok(settings);
+        let fitted = fit(&merged, &defaults);
+        // The walk's findings only: a document that does not fit logs its typed finding once
+        // per rendering through `log_fit_issue` below, not again as a walk finding. The crate
+        // may not call `validate_document` itself (D51), so the composition's copy of the
+        // typed finding is dropped here.
+        let mut issues = validate_merged(&merged, &defaults);
+        if let Err(typed) = &fitted {
+            issues.retain(|issue| issue != typed);
         }
-        fit(&defaults, &defaults)
-            .map_err(|issue| AdminError::Internal(format!("settings do not fit: {issue}")))
+        log_issues(&issues);
+        match fitted {
+            Ok(settings) => Ok(settings),
+            Err(issue) => {
+                log_fit_issue(&self.runtime, &issue);
+                // The defaults' finding is rendered verbatim here; the log writers escape
+                // `AdminError` once through `EscapedAdminError` (ADR 0022 D4).
+                fit(&defaults, &defaults)
+                    .map_err(|issue| AdminError::Internal(format!("settings do not fit: {issue}")))
+            }
+        }
     }
 
     /// The merged settings document and the defaults it was merged from.
@@ -430,7 +537,10 @@ impl AdminState {
                 crate::utils::http::path_prefix_from_relay_url(&settings.info.relay_url)
             }
             Err(error) => {
-                tracing::warn!(error = %error, "the admin surface fell back to an empty path prefix");
+                tracing::warn!(
+                    error = %EscapedAdminError(&error),
+                    "the admin surface fell back to an empty path prefix"
+                );
                 String::new()
             }
         }
@@ -546,7 +656,8 @@ impl AdminState {
     /// `limits.rateLimiter.strategy` selects it exactly as `rateLimiterFactory` does — EWMA by
     /// default, the sliding window when the settings say so (D14). The two strategies refuse
     /// differently: EWMA writes the new rate before the verdict, so a refused hit still
-    /// advances it; the sliding window records only allowed hits.
+    /// advances it; the sliding window records only allowed hits. A limiter that cannot give a
+    /// verdict refuses the request, as the wire's connection level does (ADR 0027, D21).
     pub fn hit_rate_limit(&self, settings: &Settings, key: &str, config: &RateLimitConfig) -> bool {
         let wanted = strategy_from_settings(settings);
         let mut slot = self
@@ -556,26 +667,23 @@ impl AdminState {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if slot.limiter.as_ref().map(|limiter| limiter.strategy()) != Some(wanted) {
             *slot = LimiterSlot {
-                limiter: Some(RateLimiter::from_settings(
+                limiter: Some(Arc::new(RateLimiter::from_settings(
                     settings,
                     Arc::clone(&self.clock),
-                )),
+                ))),
             };
         }
         let Some(limiter) = slot.limiter.as_ref() else {
-            return false;
+            return refuse_unavailable("the admin limiter slot is empty");
         };
         match limiter.hit(key, 1, config) {
             Ok(limited) => limited,
-            Err(error) => {
-                tracing::warn!(%error, "admin rate limiter unavailable");
-                false
-            }
+            Err(error) => refuse_unavailable(error),
         }
     }
 
-    /// Appends one admin audit entry: one `write` to the file, and a compaction once every
-    /// [`AUDIT_COMPACT_EVERY`] appends to keep [`MAX_AUDIT_ENTRIES`] (D9).
+    /// Appends one admin audit entry: one `write`, and a compaction at 4,000 entries (D9, D16).
+    /// An `Err` means the entry was not written; a failed compaction is logged and retried.
     ///
     /// The read-parse-rewrite the first cut did on every call was O(file) per request, and an
     /// unauthenticated `POST /logout` reaches it.
@@ -585,7 +693,7 @@ impl AdminState {
         remote_address: Option<&str>,
         detail: Option<Value>,
     ) -> Result<Value, AdminError> {
-        let mut appends = self
+        let mut known = self
             .runtime
             .audit
             .lock()
@@ -616,26 +724,44 @@ impl AdminState {
                 source,
             })?;
         }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
+        let mut file = open_private(std::fs::OpenOptions::new().create(true).append(true), &path)
             .map_err(|source| AdminError::Io {
-                path: path.clone(),
-                source,
-            })?;
-        let line = format!("{entry}\n");
+            path: path.clone(),
+            source,
+        })?;
+        let metadata = file.metadata().map_err(|source| AdminError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        #[cfg(unix)]
+        owner_only(&file, &metadata).map_err(|source| AdminError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        // Only a regular file is counted and compacted: reading a pipe would block on its writers.
+        let found = metadata
+            .is_file()
+            .then(|| count_audit(&path, *known, metadata.len()))
+            .flatten();
+        let mut line = format!("{entry}\n");
+        if needs_leading_newline(found, metadata.is_file()) {
+            line.insert(0, '\n');
+        }
         std::io::Write::write_all(&mut file, line.as_bytes()).map_err(|source| AdminError::Io {
             path: path.clone(),
             source,
         })?;
         drop(file);
 
-        *appends += 1;
-        if *appends >= AUDIT_COMPACT_EVERY {
-            *appends = 0;
-            compact_audit(&path)?;
-        }
+        *known = found.map(|(before, _)| {
+            settle_audit(
+                &path,
+                AuditFile {
+                    entries: before.entries + 1,
+                    len: before.len + line.len() as u64,
+                },
+            )
+        });
         Ok(entry)
     }
 
@@ -702,24 +828,35 @@ impl AdminState {
         Ok(lines.into_iter().rev().take(clamped).collect())
     }
 
-    /// Verifies one scrypt hash on the blocking pool, capped by
+    /// Verifies one password against its stored form on the blocking pool, capped by
     /// [`MAX_CONCURRENT_LOGIN_VERIFICATIONS`] so a burst of logins queues instead of stalling
-    /// the runtime that also serves the wire (D15).
-    pub async fn verify_admin_password(&self, password: String, stored: String) -> bool {
-        let Ok(_permit) = self
-            .runtime
-            .login_verifications
-            .clone()
-            .acquire_owned()
-            .await
-        else {
-            return false;
-        };
-        tokio::task::spawn_blocking(move || {
-            crate::utils::password::verify_admin_password_hash(&password, &stored)
-        })
+    /// the runtime that also serves the wire (D15). A login that cannot get a permit within
+    /// [`LOGIN_VERIFICATION_WAIT`] answers [`LoginVerification::Unavailable`] rather than
+    /// queueing without bound (D24).
+    pub async fn verify_admin_password(
+        &self,
+        password: String,
+        stored: String,
+    ) -> LoginVerification {
+        let _permit = match tokio::time::timeout(
+            LOGIN_VERIFICATION_WAIT,
+            self.runtime.login_verifications.clone().acquire_owned(),
+        )
         .await
-        .unwrap_or(false)
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_closed)) => return LoginVerification::Failed,
+            Err(_elapsed) => return LoginVerification::Unavailable,
+        };
+        let verifier = Arc::clone(&self.login_verifier);
+        if tokio::task::spawn_blocking(move || verifier(&password, &stored))
+            .await
+            .unwrap_or(false)
+        {
+            LoginVerification::Verified
+        } else {
+            LoginVerification::Failed
+        }
     }
 }
 
@@ -768,57 +905,218 @@ impl ProbeState {
     }
 }
 
+/// Fail closed: a limiter that cannot give a verdict refuses the request, and the one site
+/// both the absent and the failing limiter reach says why (ADR 0027, D21).
+fn refuse_unavailable(error: impl std::fmt::Display) -> bool {
+    tracing::warn!(%error, "admin rate limiter unavailable");
+    true
+}
+
 fn read_audit_lines(path: &Path) -> Result<Vec<Value>, AdminError> {
-    let raw = match std::fs::read_to_string(path) {
+    read_audit_file(path).map(|raw| parse_audit_lines(&raw))
+}
+
+/// Whether the entry needs a `\n` of its own before it: the file ends partway through a line, or
+/// its count failed for a regular file, so the tail is unknown and must not be joined. Where the
+/// tail was already complete, the blank line is dropped by the reader.
+fn needs_leading_newline(found: Option<(AuditFile, bool)>, is_file: bool) -> bool {
+    match found {
+        Some((_, cut_short)) => cut_short,
+        None => is_file,
+    }
+}
+
+fn read_audit_file(path: &Path) -> Result<Vec<u8>, AdminError> {
+    match std::fs::read(path) {
+        Ok(raw) => Ok(raw),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(source) => Err(AdminError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Byte lines, so a line cut mid-character is skipped rather than failing the whole read.
+fn audit_lines(raw: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
+    raw.split(|byte| *byte == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty())
+}
+
+fn parse_audit_lines(raw: &[u8]) -> Vec<Value> {
+    audit_lines(raw)
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .collect()
+}
+
+/// This process's count while the file is the length it left, else a fresh count; the flag says
+/// the file ends partway through a line.
+fn count_audit(path: &Path, known: Option<AuditFile>, len: u64) -> Option<(AuditFile, bool)> {
+    if let Some(file) = known.filter(|file| file.len == len) {
+        return Some((file, false));
+    }
+    match read_audit_file(path) {
+        Ok(raw) => {
+            let entries = audit_lines(&raw)
+                .filter(|line| serde_json::from_slice::<Value>(line).is_ok())
+                .count();
+            let len = raw.len() as u64;
+            Some((
+                AuditFile { entries, len },
+                raw.last().is_some_and(|byte| *byte != b'\n'),
+            ))
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %EscapedAdminError(&error),
+                "the admin audit log was not counted; the next append counts it"
+            );
+            None
+        }
+    }
+}
+
+/// The entry is already written, so a failed compaction is logged, not returned, and the count it
+/// leaves makes the next append retry.
+fn settle_audit(path: &Path, appended: AuditFile) -> AuditFile {
+    if appended.entries < MAX_AUDIT_ENTRIES + AUDIT_COMPACT_EVERY {
+        return appended;
+    }
+    match compact_audit(path) {
+        Ok(compacted) => compacted,
+        Err(error) => {
+            tracing::warn!(
+                error = %EscapedAdminError(&error),
+                "the admin audit log was not compacted; the next append retries"
+            );
+            appended
+        }
+    }
+}
+
+/// The staging file is opened before the log is read, so a directory that refuses it costs no read.
+fn compact_audit(path: &Path) -> Result<AuditFile, AdminError> {
+    let (staging, file) = open_staging(path)?;
+    let raw = match read_audit_file(path) {
         Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => {
-            return Err(AdminError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
+        Err(error) => {
+            discard(&staging);
+            return Err(error);
         }
     };
-    Ok(raw
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .collect())
-}
-
-/// Trims the file to its newest `MAX_AUDIT_ENTRIES` lines: read once, write a fresh file,
-/// rename it into place.
-fn compact_audit(path: &Path) -> Result<(), AdminError> {
-    let mut lines = read_audit_lines(path)?;
-    if lines.len() <= MAX_AUDIT_ENTRIES {
-        return Ok(());
+    // One past the cap says whether anything is cut.
+    let mut newest: Vec<Value> = audit_lines(&raw)
+        .rev()
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .take(MAX_AUDIT_ENTRIES + 1)
+        .collect();
+    if newest.len() <= MAX_AUDIT_ENTRIES {
+        discard(&staging);
+        return Ok(AuditFile {
+            entries: newest.len(),
+            len: raw.len() as u64,
+        });
     }
-    let excess = lines.len() - MAX_AUDIT_ENTRIES;
-    lines.drain(..excess);
-    let staging = path.with_extension("jsonl.compact");
-    write_audit_lines(&staging, &lines)?;
-    std::fs::rename(&staging, path).map_err(|source| AdminError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
-}
-
-fn write_audit_lines(path: &Path, lines: &[Value]) -> Result<(), AdminError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| AdminError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    let body: String = lines
+    newest.truncate(MAX_AUDIT_ENTRIES);
+    let body: String = newest
         .iter()
+        .rev()
         .map(|line| format!("{line}\n"))
-        .collect::<Vec<String>>()
-        .concat();
-    std::fs::write(path, body).map_err(|source| AdminError::Io {
-        path: path.to_path_buf(),
-        source,
+        .collect();
+    if let Err(source) = write_staging(file, &body) {
+        discard(&staging);
+        return Err(AdminError::Io {
+            path: staging,
+            source,
+        });
+    }
+    if let Err(source) = std::fs::rename(&staging, path) {
+        discard(&staging);
+        return Err(AdminError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    // The name earlier builds shared; a copy left there would stay readable at its old mode.
+    discard(&path.with_extension("jsonl.compact"));
+    Ok(AuditFile {
+        entries: newest.len(),
+        len: body.len() as u64,
     })
+}
+
+/// A name already on disk may be another process's staging file, so it is skipped, never removed.
+fn open_staging(path: &Path) -> Result<(PathBuf, std::fs::File), AdminError> {
+    let mut taken: Vec<String> = Vec::new();
+    for _ in 0..AUDIT_STAGING_ATTEMPTS {
+        let name = staging_name();
+        let staging = path.with_file_name(&name);
+        match open_private(
+            std::fs::OpenOptions::new().write(true).create_new(true),
+            &staging,
+        ) {
+            Ok(file) => return Ok((staging, file)),
+            Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => taken.push(name),
+            Err(source) => {
+                return Err(AdminError::Io {
+                    path: staging,
+                    source,
+                });
+            }
+        }
+    }
+    Err(AdminError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "no free staging file name after {AUDIT_STAGING_ATTEMPTS} tries: {}",
+                taken.join(", ")
+            ),
+        ),
+    })
+}
+
+fn write_staging(mut file: std::fs::File, body: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    owner_only(&file, &file.metadata()?)?;
+    std::io::Write::write_all(&mut file, body.as_bytes())
+}
+
+fn discard(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// `.admin-audit.<pid>.<n>.tmp`, as `nostream_config::store` names the settings file's.
+fn staging_name() -> String {
+    static STAGED: AtomicU64 = AtomicU64::new(0);
+    format!(
+        ".admin-audit.{}.{}.tmp",
+        std::process::id(),
+        STAGED.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Opens with `options`, asking for mode `0600` (less the umask) for a file the open creates, so it
+/// never has group or other bits; [`owner_only`] then sets the final bits.
+fn open_private(options: &mut std::fs::OpenOptions, path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Sets a regular audit file's permission bits to `0600` before anything is written to it, whatever
+/// the umask or an earlier build left; another target (a `/dev/null` link) is left alone.
+#[cfg(unix)]
+fn owner_only(file: &std::fs::File, metadata: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if metadata.is_file() && metadata.permissions().mode() & 0o777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 /// `new Date().toISOString()` for a millisecond clock reading.
@@ -840,13 +1138,44 @@ pub fn log_validation(merged: &serde_yaml::Value, defaults: &serde_yaml::Value) 
 }
 
 fn validate_merged(merged: &serde_yaml::Value, defaults: &serde_yaml::Value) -> Vec<Issue> {
-    nostream_config::validate_document(merged, defaults)
+    nostream_config::validate_document_and_fit(merged, defaults)
 }
 
 fn log_issues(issues: &[Issue]) {
     for issue in issues {
-        tracing::warn!(issue = %issue, "the settings document does not validate");
+        // The rendered finding is escaped once, here: an operator key carrying a newline must
+        // not forge a second line in the log (`Issue::Display` stays verbatim, ADR 0022 D4).
+        let rendered = issue.to_string();
+        tracing::warn!(
+            issue = %EscapedStr(&rendered),
+            "the settings document does not validate"
+        );
     }
+}
+
+/// Logs the operator's fit finding when its rendering differs from the last one logged.
+///
+/// `settings()` runs per request (D8), so an unconditional warning would repeat one broken
+/// document on every admin request. The cell holds the last rendering, not a set: a document
+/// that returns to an earlier rendering after another intervened logs again, and two documents
+/// rendering alike log once while adjacent (V22). The compare and the store take the same lock
+/// acquisition, so two concurrent calls with one rendering log once.
+fn log_fit_issue(runtime: &AdminRuntime, issue: &Issue) {
+    let rendered = issue.to_string();
+    {
+        let mut last = runtime
+            .fit_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.as_deref() == Some(rendered.as_str()) {
+            return;
+        }
+        *last = Some(rendered.clone());
+    }
+    tracing::warn!(
+        issue = %EscapedStr(&rendered),
+        "the settings document does not fit the typed schema; serving the shipped defaults"
+    );
 }
 
 #[cfg(test)]
@@ -854,6 +1183,112 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn a_failed_count_still_separates_a_regular_file() {
+        let complete = (AuditFile { entries: 1, len: 8 }, false);
+        let cut = (AuditFile { entries: 1, len: 7 }, true);
+        assert!(!needs_leading_newline(Some(complete), true));
+        assert!(needs_leading_newline(Some(cut), true));
+        assert!(
+            needs_leading_newline(None, true),
+            "an uncounted regular file may end mid-line, so the entry gets its own"
+        );
+        assert!(
+            !needs_leading_newline(None, false),
+            "a pipe keeps its framing"
+        );
+    }
+
+    // `umask` is process-wide, so the case re-runs in a child under it; only the child asserts.
+    #[cfg(unix)]
+    fn is_child_under_umask(case: &str, umask: &str) -> bool {
+        const CHILD: &str = "NOSTREAM_ADMIN_STATE_UMASK_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(
+                std::env::var_os("LLVM_PROFILE_FILE").is_none(),
+                "the umask child inherited LLVM_PROFILE_FILE; its .profraw would be unreadable to tarpaulin"
+            );
+            return true;
+        }
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"umask "$2"; exec "$0" --exact "$1""#)
+            .arg(std::env::current_exe().expect("the test binary"))
+            .arg(case)
+            .arg(umask)
+            .env(CHILD, "1")
+            // tarpaulin hands every test binary LLVM_PROFILE_FILE; under this umask LLVM
+            // writes the .profraw without the owner read bit, which its merger cannot open.
+            .env_remove("LLVM_PROFILE_FILE")
+            .output()
+            .expect("the child test run");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "the child case failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    #[cfg(unix)]
+    fn mode(metadata: &std::fs::Metadata) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        format!("{:o}", metadata.permissions().mode() & 0o777)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_the_audit_writers_create_starts_owner_only() {
+        if !is_child_under_umask(
+            "state::tests::a_file_the_audit_writers_create_starts_owner_only",
+            "022",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+
+        let file = open_private(
+            std::fs::OpenOptions::new().write(true).create_new(true),
+            &temp.path().join("admin-audit.jsonl"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            mode(&file.metadata().unwrap()),
+            "600",
+            "the file is private before owner_only runs"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staging_file_is_0600_under_an_owner_stripping_umask() {
+        if !is_child_under_umask(
+            "state::tests::a_staging_file_is_0600_under_an_owner_stripping_umask",
+            "0400",
+        ) {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (staging, file) = open_staging(&temp.path().join("admin-audit.jsonl")).unwrap();
+        write_staging(file, "{\"action\":\"admin.test\"}\n").unwrap();
+
+        assert_eq!(
+            mode(&std::fs::metadata(&staging).unwrap()),
+            "600",
+            "the owner can read the staging file the rename makes the log"
+        );
+        assert!(
+            std::fs::read_to_string(&staging)
+                .unwrap()
+                .contains("admin.test")
+        );
+    }
 
     /// The bearer credential must not reach a log through `Debug`: the derived impl printed it
     /// as decimal bytes.

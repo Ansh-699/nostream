@@ -374,6 +374,36 @@ pub(crate) fn find_stored(
     rows::decode_event(value).map(Some)
 }
 
+/// `findStoredReplaceable`: the pointer the writer left for `(author, kind)`'s slot, then that
+/// row's header. Soft deletion, expiry and the NIP-56 gate are not predicates here: the slot
+/// is occupied whether or not a read would answer the row.
+pub(crate) fn find_stored_replaceable(
+    txn: &RoTxn<'_>,
+    databases: &Databases,
+    pubkey: &Pubkey,
+    kind: Kind,
+) -> Result<Option<ReconciliationItem>, StorageError> {
+    let deduplication = crate::records::default_deduplication_for(pubkey, kind);
+    let kind_number = i32::try_from(kind.0).map_err(|_| StorageError::ValueOutOfRange {
+        column: "event_kind",
+        value: kind.0.to_string(),
+    })?;
+    let pointer = encoding::replaceable_key(pubkey, kind_number, &deduplication)?;
+    let Some(stored) = databases.replaceable.get(txn, &pointer)? else {
+        return Ok(None);
+    };
+    let event_id = encoding::event_id_from(stored)?;
+    let Some(value) = databases.events.get(txn, event_id.as_bytes())? else {
+        return Ok(None);
+    };
+    let header = rows::event_header(value)?;
+
+    Ok(Some(ReconciliationItem {
+        created_at: header.created_at,
+        event_id,
+    }))
+}
+
 /// `delete_by_pubkey_and_ids`: a soft delete that never touches kind 62 or a deleted row.
 pub(crate) fn delete_by_pubkey_and_ids(
     txn: &mut RwTxn<'_>,
@@ -1819,8 +1849,8 @@ pub(crate) struct Matcher<'a> {
     /// searched filter's keys prove none — the term index selects a row by its content — so a
     /// matcher carrying terms never sees one, whatever the caller's plan says.
     proven: Option<&'a str>,
-    /// The filter's resolved search terms, `None` when it is not a search.
-    terms: Option<Vec<String>>,
+    /// The filter's prepared search query, `None` when the filter is not a search.
+    search: Option<search::SearchQuery>,
 }
 
 impl<'a> Matcher<'a> {
@@ -1858,19 +1888,20 @@ impl<'a> Matcher<'a> {
         proven: Option<&'a str>,
         terms: Option<Vec<String>>,
     ) -> Self {
+        let search = terms.map(search::SearchQuery::new);
         Self {
             filter,
             gates,
             now,
             live,
-            proven: if terms.is_some() { None } else { proven },
-            terms,
+            proven: if search.is_some() { None } else { proven },
+            search,
         }
     }
 
     /// The search terms this matcher carries, `None` when the filter is not a search.
     pub(crate) fn terms(&self) -> Option<&[String]> {
-        self.terms.as_deref()
+        self.search.as_ref().map(search::SearchQuery::terms)
     }
 
     pub(crate) fn matches(
@@ -1885,7 +1916,7 @@ impl<'a> Matcher<'a> {
         let header = rows::event_header(value)?;
         // A search whose query held no token selects nothing: it refuses every row rather than
         // falling through to "no terms, no restriction".
-        if self.terms.as_deref().is_some_and(<[String]>::is_empty) {
+        if self.terms().is_some_and(<[String]>::is_empty) {
             return Ok(None);
         }
 
@@ -1935,15 +1966,15 @@ impl<'a> Matcher<'a> {
         // carries tag criteria pays for its body once, and a row that needs neither reads only
         // the header.
         let mut rank = None;
-        if self.carries_other_tag_criteria() || self.terms.is_some() {
+        if self.carries_other_tag_criteria() || self.search.is_some() {
             let record = rows::decode_event(value)?;
             if self.carries_other_tag_criteria()
                 && !tag_criteria_match(&self.filter.tags, &record, self.proven)
             {
                 return Ok(None);
             }
-            if let Some(terms) = &self.terms {
-                match search::verdict(&record.event.content, terms) {
+            if let Some(search) = &self.search {
+                match search.verdict(&record.event.content) {
                     Some(found) => rank = Some(found),
                     None => return Ok(None),
                 }
@@ -4427,5 +4458,69 @@ mod tests {
                 "the bounded scan yields every row the criterion selects, oldest first"
             );
         }
+    }
+    #[tokio::test]
+    async fn the_stored_replaceable_is_read_from_the_primary_slot() {
+        use crate::lmdb::LmdbBackend;
+        use crate::repositories::EventRepository;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let backend = LmdbBackend::open(directory.path())
+            .await
+            .expect("the store opens");
+        let secret = [1u8; 32];
+        let first = nostream_core::nip43::build_membership_list_event(&secret, &[], 1_700_000_000)
+            .expect("the builder");
+
+        assert_eq!(
+            backend
+                .upsert(&EventRecord::from_event(&first))
+                .await
+                .expect("the upsert"),
+            1
+        );
+        assert_eq!(
+            backend
+                .find_stored_replaceable(&first.pubkey, first.kind)
+                .await
+                .expect("the slot"),
+            Some(ReconciliationItem {
+                created_at: 1_700_000_000,
+                event_id: first.id,
+            })
+        );
+
+        backend
+            .delete_by_pubkey_and_ids(&first.pubkey, &[first.id])
+            .await
+            .expect("the soft delete");
+        assert_eq!(
+            backend
+                .find_stored_replaceable(&first.pubkey, first.kind)
+                .await
+                .expect("the slot"),
+            Some(ReconciliationItem {
+                created_at: 1_700_000_000,
+                event_id: first.id,
+            }),
+            "a soft-deleted row still occupies the slot"
+        );
+
+        let newer = nostream_core::nip43::build_membership_list_event(&secret, &[], 1_700_000_001)
+            .expect("the builder");
+        backend
+            .upsert(&EventRecord::from_event(&newer))
+            .await
+            .expect("the upsert");
+        assert_eq!(
+            backend
+                .find_stored_replaceable(&newer.pubkey, newer.kind)
+                .await
+                .expect("the slot"),
+            Some(ReconciliationItem {
+                created_at: 1_700_000_001,
+                event_id: newer.id,
+            })
+        );
     }
 }

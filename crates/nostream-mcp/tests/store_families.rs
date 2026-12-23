@@ -17,12 +17,13 @@
 //! | `a_read_only_document_reads_and_is_refused_the_user_write` | the four reads answer under a document that grants nothing, the write is denied and recorded, and no row is written |
 //! | `invoices_list_is_the_pending_walk_oldest_first` | the list is the store's pending index, not a status filter: an expired row is absent and still readable by id |
 //! | `invoices_list_pages_by_offset_and_refuses_a_page_outside_the_bound` | `offset`/`limit` are the store's own page, 0 and 501 are the one refusal, and the skip ceiling refuses 5001 and serves 5000 |
-//! | `invoices_list_serves_the_page_at_the_offset_ceiling` | the page at the ceiling is served, and the bound is on `offset`, not on `offset + limit` |
+//! | `invoices_list_serves_the_page_at_the_offset_ceiling` | the page at the ceiling is served, the bound is on `offset`, not on `offset + limit`, and the marker's four cells hold |
 //! | `invoices_get_answers_the_row_and_a_miss_is_null` | the thirteen fields, and a miss as a result — an id that is 64 hex characters is no different |
 //! | `a_confirmed_invoice_still_reads_pending` | confirmation sets the paid fields and leaves the status, and the list keeps naming the row |
 //! | `reports_list_is_the_actionable_queue_newest_first` | the queue is `find_actionable`: newest first, and a report an operator allowed is not in it |
 //! | `reports_list_refuses_a_page_outside_the_bound` | the queue shares the one page bound |
 //! | `user_get_never_calls_the_balance_read` | a users store that refuses `get_balance_by_pubkey` still answers the absent pubkey: the payload's one read is the row |
+//! | `a_sidecar_revoke_is_republished_by_the_relay_reconcile` | the door writes the revoke row and no list; the daemon's reconcile loop over the same LMDB store signs the canonical list |
 //!
 //! The store is the harness's LMDB backend, seeded the way the storage tests seed it: the
 //! repository traits' own writes, so a case reads back through `find_by_pubkey` rather than
@@ -32,18 +33,28 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 use common::{Fixture, Grant, TestMcp, event, id_of, payload, text};
-use nostream_core::{EventId, Filter, Pubkey};
+use nostream_core::lifecycle::ShutdownState;
+use nostream_core::nip43::build_membership_list_event;
+use nostream_core::{EventId, Filter, Kind, Pubkey};
 use nostream_mcp::{
     FORBIDDEN, MAX_ROWS_PER_SKIP, TOOL_INVOICES_GET, TOOL_INVOICES_LIST, TOOL_REPORTS_LIST,
     TOOL_USER_ADMIN, TOOL_USER_GET, audit_action,
 };
+use nostream_relay::nip43_membership::MembershipListPublisher;
+use nostream_relay::relay_key::RelayKeySource;
+use nostream_services::workers::membership_list::MembershipListWorker;
 use nostream_storage::repositories::{
-    EventRepository, FieldUpdate, Invoice, InvoiceRepository, InvoiceStatus, InvoiceUnit,
-    NewReport, Report, ReportRepository, ReportType, User, UserPatch, UserRepository,
+    EventRecord, EventRepository, FieldUpdate, Invoice, InvoicePurpose, InvoiceRepository,
+    InvoiceStatus, InvoiceUnit, NewReport, ReconciliationItem, Report, ReportRepository,
+    ReportType, User, UserPatch, UserRepository,
 };
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
 
 /// The published keyspace's `"ab".repeat(32)`, as a pubkey.
 fn key() -> Pubkey {
@@ -98,6 +109,9 @@ fn invoice(id: &str, pubkey: &Pubkey, status: InvoiceStatus, created_at: DateTim
         amount_paid: None,
         unit: InvoiceUnit::Sats,
         status,
+        purpose: InvoicePurpose::Admission,
+        term_amount_msats: None,
+        term_period_seconds: None,
         description: format!("invoice {id}"),
         confirmed_at: None,
         expires_at: None,
@@ -591,6 +605,11 @@ async fn invoices_list_is_the_pending_walk_oldest_first() {
         vec!["inv-t1", "inv-t2"],
         "the pending index, oldest first"
     );
+    assert_eq!(
+        payload(&listed)["truncated"],
+        json!(false),
+        "a short page means the pending set ended"
+    );
 
     let single = client
         .call(TOOL_INVOICES_GET, json!({ "id": "inv-expired" }))
@@ -632,6 +651,11 @@ async fn invoices_list_pages_by_offset_and_refuses_a_page_outside_the_bound() {
         .await;
     assert_eq!(paged.is_error, Some(false), "{}", text(&paged));
     assert_eq!(ids(&payload(&paged), "invoices"), vec!["inv-p2"]);
+    assert_eq!(
+        payload(&paged)["truncated"],
+        json!(true),
+        "a full page whose next offset stays at or under 5000 means another page is servable"
+    );
 
     for given in [0, 501] {
         let refused = client
@@ -701,8 +725,38 @@ async fn invoices_list_serves_the_page_at_the_offset_ceiling() {
         .await;
     assert_eq!(last.is_error, Some(false), "{}", text(&last));
     assert_eq!(ids(&payload(&last), "invoices"), vec!["inv-skip-05000"]);
+    assert_eq!(
+        payload(&last)["truncated"],
+        json!(false),
+        "a full page at the bound is the deepest this door serves, not evidence of more"
+    );
+
+    let short = client
+        .call(
+            TOOL_INVOICES_LIST,
+            json!({ "offset": MAX_ROWS_PER_SKIP, "limit": 2 }),
+        )
+        .await;
+    assert_eq!(short.is_error, Some(false), "{}", text(&short));
+    assert_eq!(ids(&payload(&short), "invoices"), vec!["inv-skip-05000"]);
+    assert_eq!(
+        payload(&short)["truncated"],
+        json!(false),
+        "a short page at the bound means the pending set ended"
+    );
 
     let below = MAX_ROWS_PER_SKIP - 1;
+    let one = client
+        .call(TOOL_INVOICES_LIST, json!({ "offset": below, "limit": 1 }))
+        .await;
+    assert_eq!(one.is_error, Some(false), "{}", text(&one));
+    assert_eq!(ids(&payload(&one), "invoices"), vec!["inv-skip-04999"]);
+    assert_eq!(
+        payload(&one)["truncated"],
+        json!(true),
+        "a full page whose next offset stays at or under 5000 means another page is servable"
+    );
+
     let paged = client
         .call(TOOL_INVOICES_LIST, json!({ "offset": below, "limit": 2 }))
         .await;
@@ -710,6 +764,11 @@ async fn invoices_list_serves_the_page_at_the_offset_ceiling() {
     assert_eq!(
         ids(&payload(&paged), "invoices"),
         vec!["inv-skip-04999", "inv-skip-05000"]
+    );
+    assert_eq!(
+        payload(&paged)["truncated"],
+        json!(false),
+        "a full page past the bound is not evidence of more"
     );
 }
 
@@ -737,7 +796,7 @@ async fn invoices_get_answers_the_row_and_a_miss_is_null() {
     let row = answer["invoice"].as_object().expect("one invoice row");
     assert_eq!(
         row.len(),
-        13,
+        14,
         "the struct's own field count: {}",
         row.keys().cloned().collect::<Vec<_>>().join(", ")
     );
@@ -749,6 +808,7 @@ async fn invoices_get_answers_the_row_and_a_miss_is_null() {
         "amount_paid",
         "unit",
         "status",
+        "purpose",
         "description",
         "confirmed_at",
         "expires_at",
@@ -758,11 +818,12 @@ async fn invoices_get_answers_the_row_and_a_miss_is_null() {
     ] {
         assert!(
             row.contains_key(field),
-            "{field} is one of the thirteen: {answer}"
+            "{field} is one of the fourteen: {answer}"
         );
     }
     assert_eq!(answer["invoice"]["unit"], "sats", "{answer}");
     assert_eq!(answer["invoice"]["status"], "pending", "{answer}");
+    assert_eq!(answer["invoice"]["purpose"], "admission", "{answer}");
     for field in ["amount_paid", "confirmed_at", "expires_at", "verify_url"] {
         assert!(answer["invoice"][field].is_null(), "{field}: {answer}");
     }
@@ -932,5 +993,126 @@ async fn user_get_never_calls_the_balance_read() {
         payload(&result),
         json!({ "user": null, "balance": 0 }),
         "the row is absent and the balance is the row's own field, so no second read answers it"
+    );
+}
+
+/// The kind-13534 slot the replaceable index names for `pubkey`.
+async fn slot(fixture: &TestMcp, pubkey: &Pubkey) -> Option<ReconciliationItem> {
+    EventRepository::find_stored_replaceable(&*fixture.backend, pubkey, Kind(13_534))
+        .await
+        .expect("the slot")
+}
+
+/// A revoke through the keyless door leaves the store row written and the list stale; the
+/// daemon's reconcile loop over the same LMDB store writes the canonical list.
+#[tokio::test]
+async fn a_sidecar_revoke_is_republished_by_the_relay_reconcile() {
+    let fixture = TestMcp::start_with(Fixture::default().with(
+        "nip43",
+        json!({ "enabled": true, "publishMembershipList": true }),
+    ))
+    .await;
+    let client = fixture.client().await;
+
+    let a = Pubkey::from_byte_array([0x44; 32]);
+    let b = Pubkey::from_byte_array([0x55; 32]);
+    let keys = Arc::new(RelayKeySource::from_values(Some("01".repeat(32)), None));
+    let relay = keys.resolve("wss://relay.example").expect("the relay key");
+
+    // The door holds no key, so a list naming both members is seeded the way the relay would
+    // have written it, and both rows are admitted through the store's own write.
+    let seeded = build_membership_list_event(&relay.secret_key, &[a, b], 1_700_000_000)
+        .expect("the seeded list");
+    EventRepository::upsert(&*fixture.backend, &EventRecord::from_event(&seeded))
+        .await
+        .expect("the seeded row");
+    seed_user(&fixture, &a).await;
+    seed_user(&fixture, &b).await;
+
+    let before = slot(&fixture, &relay.public_key)
+        .await
+        .expect("the seed writes the slot");
+    assert_eq!(before.event_id, seeded.id);
+
+    let revoked = client
+        .call(
+            TOOL_USER_ADMIN,
+            json!({ "pubkey": b.to_string(), "action": "revoke" }),
+        )
+        .await;
+    assert_eq!(revoked.is_error, Some(false), "{}", text(&revoked));
+    let answer = payload(&revoked);
+    assert_eq!(answer["user"]["is_admitted"], false, "{answer}");
+
+    // The base behaviour the issue describes: the row write lands and the list does not move.
+    let stale = slot(&fixture, &relay.public_key).await.expect("the slot");
+    assert_eq!(stale.event_id, before.event_id, "the door writes no list");
+    let stored = EventRepository::find_stored(&*fixture.backend, &stale.event_id)
+        .await
+        .expect("the row")
+        .expect("a row");
+    assert_eq!(
+        stored.event.tags,
+        vec![
+            vec!["-".to_owned()],
+            vec!["member".to_owned(), a.to_string()],
+            vec!["member".to_owned(), b.to_string()],
+        ],
+        "the revoked key is still named"
+    );
+
+    let settings = Arc::new(fixture.state.settings().expect("the fixture settings load"));
+    let (hub, _receiver) = broadcast::channel(4);
+    let publisher = MembershipListPublisher::new(
+        settings,
+        fixture.clock.clone(),
+        Arc::clone(&fixture.state.stores().events),
+        Arc::clone(&fixture.state.stores().users),
+        Arc::clone(&keys),
+        hub,
+    );
+    let worker = Arc::new(MembershipListWorker::new(
+        publisher,
+        Duration::from_millis(10),
+    ));
+    let shutdown = ShutdownState::new();
+    let task = tokio::spawn(Arc::clone(&worker).run(shutdown.clone()));
+
+    let moved = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if slot(&fixture, &relay.public_key)
+                .await
+                .is_some_and(|item| item.event_id != before.event_id)
+            {
+                return;
+            }
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    shutdown.begin_draining();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    assert!(
+        moved.is_ok(),
+        "the reconcile republishes within the bounded wait"
+    );
+
+    let republished = slot(&fixture, &relay.public_key)
+        .await
+        .expect("the republished slot");
+    assert_ne!(republished.event_id, before.event_id);
+    assert_eq!(republished.created_at, 1_700_000_001);
+    let stored = EventRepository::find_stored(&*fixture.backend, &republished.event_id)
+        .await
+        .expect("the row")
+        .expect("a row");
+    assert_eq!(
+        stored.event.tags,
+        vec![
+            vec!["-".to_owned()],
+            vec!["member".to_owned(), a.to_string()],
+        ]
     );
 }

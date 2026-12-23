@@ -4,6 +4,10 @@
 //! The fallback rule is the capture's: a user configuration that cannot be read or does not
 //! validate never aborts the process. It is reported as [`Issue`] values and the caller gets
 //! the shipped defaults, so a broken `settings.yaml` cannot stop a relay from starting.
+//!
+//! `load` itself never refuses. On a rejection it also records what store the discarded
+//! document selected ([`LoadOutcome::discarded_store_selection`]), so the daemon's gate can
+//! refuse a substitution that would override it (ADR 0022).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -263,6 +267,32 @@ pub fn fit(candidate: &Value, defaults: &Value) -> Result<Settings, Issue> {
     }
 }
 
+/// Validates a document with both stages: the walk, then the typed schema.
+///
+/// [`validate_document`]'s findings come first, in its own order, then [`fit`]'s finding when
+/// the document does not fit the typed schema. The typed finding is admitted unless a walk
+/// finding's path is *equal* to it — exact string equality over the rendered paths, not a
+/// prefix — because the walk's array-element parent line would otherwise swallow the typed
+/// child that names the offending key. `$` is admitted like any other path: a scalar or
+/// sequence user document survives the merge, so both stages can report `$`, and equality
+/// keeps one line rather than two because their messages differ; `$` is also the only report
+/// a class-level typed fault has.
+pub fn validate_document_and_fit(candidate: &Value, defaults: &Value) -> Vec<Issue> {
+    let mut issues = validate_document(candidate, defaults);
+    if let Err(issue) = fit(candidate, defaults) {
+        admit(&mut issues, issue);
+    }
+    issues
+}
+
+/// Appends the typed finding unless the walk already reported its exact path.
+fn admit(issues: &mut Vec<Issue>, issue: Issue) {
+    if issues.iter().any(|existing| existing.path == issue.path) {
+        return;
+    }
+    issues.push(issue);
+}
+
 /// Restores the declared type of every `f64` leaf the projection lost to [`serialize_js_number`].
 ///
 /// Each path in [`crate::settings::FLOAT_FIELDS`] that the projection carries is replaced by
@@ -375,18 +405,42 @@ fn find_misfit(schema: &Value, candidate: &Value, path: &mut Vec<PathToken>) -> 
     }
 }
 
+/// A store selection the rejected user document made, so the daemon can refuse a
+/// substitution that would override it (ADR 0022).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscardedStoreSelection {
+    /// The dotted path the document set: `eventStore.backend`, or the refused path at
+    /// `eventStore` or below it.
+    pub path: String,
+    /// The scalar at that path rendered as YAML text; `None` when the value there is not a
+    /// scalar.
+    pub value: Option<String>,
+}
+
 /// The result of loading the effective settings.
 #[derive(Debug, Clone)]
 pub struct LoadOutcome {
     /// The effective typed settings (the defaults when `used_defaults` is true).
     pub settings: Settings,
-    /// Findings from the user's document, in the validator's order. Empty on success.
+    /// Findings from the user's document: the document walk's in its capture order, then the
+    /// typed stage's finding when it is not already there. The unreadable arm is the third:
+    /// an unreadable user document populates this with `$: failed to load user settings: {error}`.
+    /// Empty on success.
     pub issues: Vec<Issue>,
     /// Whether the user's document was rejected and the defaults were substituted.
     pub used_defaults: bool,
+    /// What the rejected document selected for the event store, when it selected one.
+    ///
+    /// `None` on a clean load, when the document names no `eventStore` key, and on the
+    /// unreadable arm, which has no document to read. It never alters `settings`, `issues`
+    /// or `used_defaults`.
+    pub discarded_store_selection: Option<DiscardedStoreSelection>,
 }
 
 /// Loads and validates the effective settings, falling back to the defaults on any failure.
+///
+/// `issues` is [`validate_document_and_fit`]'s list: the document walk's findings in their
+/// capture order, then the typed stage's finding when it is not already there.
 pub fn load(paths: &SettingsPaths) -> Result<LoadOutcome, ConfigError> {
     let defaults = load_defaults(&paths.default_settings_file)?;
     let defaults_settings: Settings =
@@ -402,6 +456,7 @@ pub fn load(paths: &SettingsPaths) -> Result<LoadOutcome, ConfigError> {
                     format!("failed to load user settings: {error}"),
                 )],
                 used_defaults: true,
+                discarded_store_selection: None,
             });
         }
     };
@@ -411,30 +466,63 @@ pub fn load(paths: &SettingsPaths) -> Result<LoadOutcome, ConfigError> {
             settings: defaults_settings,
             issues: Vec::new(),
             used_defaults: false,
+            discarded_store_selection: None,
         });
     };
 
     let merged = merge(&defaults, &user);
-    let issues = validate_document(&merged, &defaults);
-    if !issues.is_empty() {
-        return Ok(LoadOutcome {
-            settings: defaults_settings,
-            issues,
-            used_defaults: true,
-        });
+    let mut issues = validate_document(&merged, &defaults);
+    match fit(&merged, &defaults) {
+        Ok(settings) => {
+            if issues.is_empty() {
+                return Ok(LoadOutcome {
+                    settings,
+                    issues,
+                    used_defaults: false,
+                    discarded_store_selection: None,
+                });
+            }
+        }
+        Err(issue) => admit(&mut issues, issue),
     }
 
-    match fit(&merged, &defaults) {
-        Ok(settings) => Ok(LoadOutcome {
-            settings,
-            issues,
-            used_defaults: false,
-        }),
-        Err(issue) => Ok(LoadOutcome {
-            settings: defaults_settings,
-            issues: vec![issue],
-            used_defaults: true,
-        }),
+    let discarded_store_selection = discarded_store_selection(&user, &issues);
+    Ok(LoadOutcome {
+        settings: defaults_settings,
+        issues,
+        used_defaults: true,
+        discarded_store_selection,
+    })
+}
+
+/// Records the store the rejected document selected: `eventStore.backend` when the document
+/// states it, otherwise the first refused path at `eventStore` or below it.
+fn discarded_store_selection(
+    document: &Value,
+    issues: &[Issue],
+) -> Option<DiscardedStoreSelection> {
+    if let Some(value) = lookup(document, "eventStore.backend") {
+        return Some(DiscardedStoreSelection {
+            path: "eventStore.backend".to_owned(),
+            value: yaml_scalar(value),
+        });
+    }
+    let issue = issues
+        .iter()
+        .find(|issue| issue.path == "eventStore" || issue.path.starts_with("eventStore."))?;
+    Some(DiscardedStoreSelection {
+        path: issue.path.clone(),
+        value: lookup(document, &issue.path).and_then(yaml_scalar),
+    })
+}
+
+/// Renders a YAML scalar as its text; a mapping, sequence or tagged value is not a scalar.
+fn yaml_scalar(value: &Value) -> Option<String> {
+    match value {
+        Value::Mapping(_) | Value::Sequence(_) | Value::Tagged(_) => None,
+        scalar => serde_yaml::to_string(scalar)
+            .ok()
+            .map(|text| text.trim_end().to_owned()),
     }
 }
 

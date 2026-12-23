@@ -145,9 +145,11 @@ daemon setup failed: failed to read /tmp/resources/default-settings.yaml: No suc
 exit 1
 ```
 
-**`--check` is the only mode that exits 2.** It validates and stops
-(`crates/nostreamd/src/settings_gate.rs:1-11`). The exit codes are 0 for success, 2 for invalid
-settings, 1 for anything else (`crates/nostreamd/src/main.rs:97-111`):
+**`--check` and a refused store selection are the only modes that exit 2.** `--check` validates
+and stops (`crates/nostreamd/src/settings_gate.rs`); a serve path refuses when the rejected
+document selected an event store the substitution would override (ADR 0022, below). The exit
+codes are 0 for success, 2 for invalid settings, 1 for anything else
+(`crates/nostreamd/src/main.rs:97-111`):
 
 ```
 $ nostreamd --check --config-dir /tmp/046-scratch/cfg
@@ -165,15 +167,33 @@ settings invalid: 1 issues
 exit 2
 ```
 
-**A bad setting does not stop a run** — the daemon says so and continues on the shipped
-defaults, which is the behaviour to know before wondering why a setting had no effect:
+**A bad setting in a document that names no store does not stop a run** — the daemon says so and
+continues on the shipped defaults, which is the behaviour to know before wondering why a setting
+had no effect:
 
 ```
-$ nostreamd --config-dir /tmp/046-scratch/cfg-bad --data-dir /tmp/046-scratch/data --listen-port 5744
-eventStore.backend: backend must be one of: postgres, lmdb
+$ nostreamd --config-dir /tmp/046-scratch/cfg-limits --data-dir /tmp/046-scratch/data --listen-port 5744
+limits.rateLimiter.strategy: strategy must be ewma or sliding_window
 nostreamd: continuing on the shipped defaults (1 issue(s) in the user settings)
 INFO event store backend resolved backend=Postgres
 ```
+
+**A refused store selection stops a run.** A rejected document that selected an event store the
+substitution would override — `eventStore.backend` naming a backend other than the one that
+would serve, or a fault at `eventStore` or below it — refuses to start before the gate resolves a
+backend or opens a store, because serving the shipped Postgres while the deployment was
+configured for LMDB would write into the wrong store (ADR 0022):
+
+```
+$ DB_URI=postgres://postgres:postgres@127.0.0.1:1/nostream nostreamd --config-dir /tmp/048-scratch/cfg-bad-lmdb --listen-port 5744
+limits.rateLimiter.strategy: strategy must be ewma or sliding_window
+nostreamd: refusing to start: the rejected settings document sets eventStore.backend=lmdb; the shipped defaults would serve postgres
+settings invalid: 1 issues
+exit 2
+```
+
+A document that cannot be parsed has no readable selection, so it keeps the continuation above
+(ADR 0022, decision 5).
 
 **The port** is `--listen-port`, then `PORT`, then `RELAY_PORT`, then `8008`
 (`crates/nostreamd/src/main.rs:149-161`). Measured, each with the same `--data-dir`:
@@ -424,7 +444,14 @@ grants the nine read tools, and `["write"]` adds the five that write.
 
 The mode also needs `admin.enabled: true`, opens the same store the relay door does, and logs to
 stderr so no log line can corrupt the protocol on stdout
-(`crates/nostreamd/src/telemetry.rs:1-10`). Its audit sink is the same
+(`crates/nostreamd/src/telemetry.rs:1-10`). At `--log-level debug` the MCP SDK's (`rmcp`) own
+debug lines are suppressed: the SDK logs every inbound request's arguments verbatim, so a
+`settings_set` call would put a target's bot token in the log, and in this mode the log is stderr.
+The suppression holds whatever sets the level — the flag, `LOG_LEVEL` or
+`RUST_LOG=rmcp::service=debug` — so an MCP session shows nothing from the SDK below INFO (the
+`received request`/`response message` lines are gone); nostream's own debug lines and the
+`mcp server on stdio` banner are unaffected. The decision is ADR 0025's (D20), in
+`docs/rewrite/decisions/0025-mcp-debug-log-redaction.md`. Its audit sink is the same
 `<config>/admin-audit.jsonl` the console appends to, and one config directory has one writer:
 run the console or the pipe, not both (`crates/nostream-mcp/src/lib.rs:9-13`).
 
@@ -441,7 +468,7 @@ Not Found
 ```
 
 **NIP-11 is not served yet.** The document's builder exists
-(`crates/nostream-relay/src/lib.rs:41-43`) and nothing mounts it, so the relay-status request
+(`crates/nostream-relay/src/lib.rs:37-39`) and nothing mounts it, so the relay-status request
 gets the `404` above; that decision and what it takes to serve it are ADR 0016's
 (`docs/rewrite/decisions/0016-relay-status-and-nip11.md`). `nostream-cli info` prints the
 self-key the document would carry, or says why it cannot:

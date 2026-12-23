@@ -20,6 +20,7 @@ use nostream_config::{SettingsPaths, load_defaults};
 use nostream_core::clock::{Clock, TestClock};
 use nostream_core::nip05::Nip05Fetch;
 use nostream_core::random::SystemRandom;
+use nostream_relay::limits::Limiter;
 use nostream_services::{HttpClient, ReqwestClient, ServiceStores};
 use nostream_storage::lmdb::LmdbBackend;
 use nostream_storage::repositories::{
@@ -79,8 +80,14 @@ pub struct Fixture {
         Option<Arc<dyn nostream_storage::repositories::NotificationDeliveryLogRepository>>,
     /// The NIP-05 fetch seam, when a case scripts the verification outcome.
     pub fetch: Option<Arc<dyn Nip05Fetch>>,
+    /// The limiter to run instead of the settings' one, when a case drives its failure path.
+    pub limiter: Option<Arc<dyn Limiter>>,
+    /// The password verifier to run instead of scrypt, when a case drives the pool's wait.
+    pub login_verifier: Option<nostream_admin::state::LoginVerifier>,
     /// The scrape endpoint, when the case enables it (ADR 0021, decision 2).
     pub metrics: Option<Arc<PrometheusMetrics>>,
+    /// The console's resources tree, when a case serves its own files.
+    pub resources_root: Option<PathBuf>,
 }
 
 impl Default for Fixture {
@@ -96,7 +103,10 @@ impl Default for Fixture {
             nip05: None,
             delivery_log: None,
             fetch: None,
+            limiter: None,
+            login_verifier: None,
             metrics: None,
+            resources_root: None,
         }
     }
 }
@@ -197,11 +207,13 @@ impl TestServer {
         let state = Arc::new(AdminState::with_random(
             AdminStateConfig {
                 paths: SettingsPaths::from_config_dir(&repo_root(), &config_dir),
-                resources_root: resources_root(),
+                resources_root: fixture.resources_root.unwrap_or_else(resources_root),
                 secret: fixture.secret,
                 stores,
                 http,
                 fetch,
+                limiter: fixture.limiter,
+                login_verifier: fixture.login_verifier,
                 clock: clock.clone(),
                 grafana: GrafanaSettings::default(),
                 metrics_interval: fixture.metrics_interval,
@@ -541,6 +553,17 @@ impl EventRepository for SlowEventRepository {
         &'a self,
         _id: &'a nostream_core::EventId,
     ) -> nostream_storage::repositories::StorageFuture<'a, Option<EventRecord>> {
+        Box::pin(async { Err(not_implemented()) })
+    }
+
+    fn find_stored_replaceable<'a>(
+        &'a self,
+        _pubkey: &'a nostream_core::Pubkey,
+        _kind: nostream_core::Kind,
+    ) -> nostream_storage::repositories::StorageFuture<
+        'a,
+        Option<nostream_storage::repositories::ReconciliationItem>,
+    > {
         Box::pin(async { Err(not_implemented()) })
     }
 

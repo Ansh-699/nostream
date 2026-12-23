@@ -22,6 +22,7 @@ jobs:
     outputs:
       src: ${{ steps.filter.outputs.src }}
       rust: ${{ steps.filter.outputs.rust }}
+      rust-coverage: ${{ steps.filter.outputs.rust-coverage }}
     steps:
       - uses: actions/checkout@v4.4.0
         with:
@@ -56,8 +57,20 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - 'resources/default-settings.yaml'
+              - 'resources/admin/**'
               - 'scripts/rust.sh'
               - 'fuzz/**'
+              - '.github/workflows/checks.yml'
+            # Rust Coverage instruments only the workspace, so a fuzz-only PR still runs
+            # Rust Checks (which compiles and formats fuzz/) but skips the coverage job.
+            rust-coverage:
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'resources/default-settings.yaml'
+              - 'resources/admin/**'
+              - 'scripts/rust.sh'
               - '.github/workflows/checks.yml'
 
   commit-lint:
@@ -161,9 +174,7 @@ jobs:
         if: ${{ always() }}
         with:
           path-to-lcov: ./.coverage/unit/lcov.info
-          flag-name: Unit
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          parallel: true
 
   test-integrations-and-cover:
     name: Integration Tests and Coverage
@@ -193,40 +204,6 @@ jobs:
         with:
           access-token: ${{ secrets.GITHUB_TOKEN }}
           path: .test-reports/integration/report.json
-      - name: Run coverage for integration tests
-        run: pnpm run docker:cover:integration
-      - name: Coveralls
-        uses: coverallsapp/github-action@v2.3.6
-        if: ${{ always() }}
-        with:
-          path-to-lcov: .coverage/integration/lcov.info
-          flag-name: Integration
-          parallel: true
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/upload-artifact@v4.6.2
-        name: Upload coverage report for integration tests
-        if: ${{ always() }}
-        with:
-          name: integration-coverage-lcov
-          path: .coverage/integration/lcov.info
-
-  post-tests:
-    name: Post Tests
-    runs-on: ubuntu-latest
-    needs:
-      - changes
-      - test-units-and-cover
-      - test-integrations-and-cover
-    if: ${{ always() }}
-    steps:
-      - name: Coveralls Finished
-        uses: coverallsapp/github-action@v2.3.6
-        if: |
-          needs.test-units-and-cover.result != 'skipped' ||
-          needs.test-integrations-and-cover.result != 'skipped'
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          parallel-finished: true
 
   rust-checks:
     name: Rust Checks
@@ -266,41 +243,131 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Clippy (all targets)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Clippy (strict, lib+bins)
         run: >-
-          cargo clippy --workspace --lib --bins --all-features --
+          cargo clippy --locked --workspace --lib --bins --all-features --
           -D warnings -D clippy::unwrap_used -D clippy::expect_used
           -D clippy::todo -D clippy::unimplemented -D clippy::panic
       - name: Tests
-        run: cargo test --workspace --all-features
+        run: cargo test --locked --workspace --all-features
+      # A TLS-enabled Postgres beside the plaintext service above. The cert pair and PGDATA
+      # live under RUNNER_TEMP; the server runs as the invoking uid, so the 0600 key it wrote
+      # is readable to it and no chown is needed. Port 5433: 5432 is the service
+      # (checks.yml:242-243). The wait requires both pg_isready inside the container and a TCP
+      # connect to 127.0.0.1:5433 from the runner, so a server that starts but never binds the
+      # published port fails here with its logs, not later as a sqlx timeout.
+      # This is the CI twin of the TLS server in `scripts/storage-parity.sh`, not a second
+      # design: it differs only where a hosted runner requires it — a one-day self-signed pair
+      # under RUNNER_TEMP instead of the host's, a published 127.0.0.1 port, and the TCP
+      # readiness probe below. Edit one copy and the other must change with it.
+      # `pg_isready -h 127.0.0.1` is a TCP probe, not the default unix-socket one: initdb runs
+      # a temporary server with `listen_addresses=''` (docker-entrypoint.sh,
+      # `docker_temp_server_start`) that answers a socket probe before the real server binds,
+      # so only the TCP form says "accepting connections".
+      - name: Start the TLS Postgres
+        timeout-minutes: 5
+        run: |
+          set -eu
+          d="$RUNNER_TEMP/parity-tls"
+          rm -rf "$d"
+          mkdir -p "$d/certs" "$d/pgdata"
+          chmod 700 "$d"; chmod 755 "$d/certs"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=localhost" \
+            -keyout "$d/certs/server.key" -out "$d/certs/server.crt"
+          chmod 600 "$d/certs/server.key"; chmod 644 "$d/certs/server.crt"
+          docker run -d --name parity-tls \
+            --user "$(id -u):$(id -g)" \
+            -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=postgres -e PGDATA=/pgdata \
+            -v "$d/certs:/certs:ro" -v "$d/pgdata:/pgdata" \
+            -p 127.0.0.1:5433:5432 postgres:16-alpine \
+            -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key
+          for i in $(seq 1 30); do
+            if docker exec parity-tls pg_isready -h 127.0.0.1 -U postgres -d postgres >/dev/null 2>&1 \
+               && (exec 3<>/dev/tcp/127.0.0.1/5433) 2>/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs parity-tls
+          exit 1
       # The database-backed storage targets create and migrate their own scratch databases; the
       # Cucumber half of the harness stays in scripts/storage-parity.sh.
       - name: Storage parity against Postgres
         env:
           PARITY_ADMIN_URL: postgres://postgres:postgres@localhost:5432/postgres
-        run: cargo test -p nostream-storage --test migrations --test parity --test migration_pg --test clean_up -- --ignored --test-threads=1
+          PARITY_TLS_ADMIN_URL: postgres://postgres:postgres@127.0.0.1:5433/postgres?sslmode=require
+          PARITY_TLS_REQUIRED: "1"
+        run: cargo test --locked -p nostream-storage --test migrations --test parity --test migration_pg --test clean_up -- --ignored --test-threads=1
       # The daemon's own composition over Postgres (#1206): an event one nostreamd process
       # accepts is read back by a second, against a scratch database the target migrates.
       - name: Daemon store against Postgres
         env:
           PARITY_ADMIN_URL: postgres://postgres:postgres@localhost:5432/postgres
-        run: cargo test -p nostreamd --all-features --test store_wiring -- --ignored --test-threads=1
+        run: cargo test --locked -p nostreamd --all-features --test store_wiring -- --ignored --test-threads=1
       # The benchmark rig's Postgres column: the same workload and the same `--verify` the LMDB
       # arm runs, against the scratch database it drops and recreates. The dev profile is
       # deliberate — this proves the path and the counts, and its timings are cited nowhere.
       - name: Benchmark harness against Postgres
         env:
           PARITY_ADMIN_URL: postgres://postgres:postgres@localhost:5432/postgres
-        run: cargo run -p nostream-storage --example bench -- --backend postgres --events 2000 --seed 7 --verify --out /tmp/bench-postgres.json
+        run: cargo run --locked -p nostream-storage --example bench -- --backend postgres --events 2000 --seed 7 --verify --out /tmp/bench-postgres.json
       # `cargo test --workspace` builds an example target and never runs its tests, so the rig's
       # own tests need a command that does. They carry the rules `--verify` asserts.
       - name: Benchmark harness unit tests
-        run: cargo test -p nostream-storage --all-features --example bench
+        run: cargo test --locked -p nostream-storage --all-features --example bench
       - name: Storage builds without the Postgres driver
-        run: cargo check -p nostream-storage --no-default-features --all-targets
+        run: cargo check --locked -p nostream-storage --no-default-features --all-targets
+      # A `--all-features` build would compile the `testing` doubles, so the shipping property
+      # has to be asserted on a default-feature release build of every shipping package (the
+      # eight runtime crates the release image ships): no rlib carries a fake symbol, and no
+      # package's normal and build edges enable a `testing` feature — the edge set below
+      # excludes dev edges, which is the only place the feature is legitimately on (ADR 0034,
+      # D47). The guard builds into its own target dir so the evidence it measures survives the
+      # workspace `--all-features` release build that follows into `target/release` (#1517).
+      - name: Release build carries no test doubles
+        run: |
+          set -eu
+          guard_target=target/guard-default
+          binaries="nostreamd nostream-cli"
+          rlib_packages="nostream-relay nostream-services nostream-config nostream-storage nostream-core nostream-admin"
+          packages="$binaries $rlib_packages"
+          pkg_flags=""
+          for package in $packages; do pkg_flags="$pkg_flags -p $package"; done
+          cargo build --locked --release --target-dir "$guard_target" $pkg_flags
+          for binary in $binaries; do
+            binary_path="$guard_target/release/$binary"
+            test -f "$binary_path" || { echo "the guard build produced no $binary_path" >&2; exit 1; }
+            count=$(nm -C "$binary_path" | grep -c InMemoryEventRepository || true)
+            echo "$binary: $count InMemoryEventRepository symbols in $binary_path"
+            if [ "$count" -ne 0 ]; then
+              echo "$binary_path carries $count InMemoryEventRepository symbols" >&2
+              exit 1
+            fi
+          done
+          for package in $rlib_packages; do
+            rlib="$guard_target/release/lib$(printf '%s' "$package" | tr '-' '_').rlib"
+            test -f "$rlib" || { echo "the guard build produced no $rlib" >&2; exit 1; }
+            count=$(nm -C "$rlib" | grep -c InMemoryEventRepository || true)
+            echo "$package: $count InMemoryEventRepository symbols in $rlib"
+            if [ "$count" -ne 0 ]; then
+              echo "$rlib carries $count InMemoryEventRepository symbols" >&2
+              exit 1
+            fi
+          done
+          edges=0
+          for package in $packages; do
+            count=$(cargo tree --locked -p "$package" -e normal,build,features | grep -c 'feature "testing"' || true)
+            echo "$package: $count testing edges"
+            edges=$((edges + count))
+          done
+          echo "total testing edges across the shipping set: $edges"
+          if [ "$edges" -ne 0 ]; then
+            echo "the release dependency trees enable a testing feature ($edges edges)" >&2
+            exit 1
+          fi
       - name: Release build
-        run: cargo build --workspace --all-features --release
+        run: cargo build --locked --workspace --all-features --release
       # The fuzz crate is its own workspace, so none of the checks above see it — the job's own
       # `cargo fmt --all --check` skips `fuzz/`, and naming its manifest is what brings it under
       # the same pinned rustfmt.
@@ -310,8 +377,117 @@ jobs:
       # `-Zsanitizer` needs) and compiles only: no campaign runs here. A parser change that
       # breaks the crate fails this step instead of surfacing at the next campaign.
       - name: Fuzz crate compiles
-        run: cd fuzz && cargo check
+        run: cd fuzz && cargo check --locked
 
+  rust-coverage:
+    name: Rust Coverage
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.rust-coverage == 'true'
+    timeout-minutes: 30
+    # No `postgres` service: this job used to copy `rust-checks`' fixture, but every DB-backed
+    # target here is `#[ignore]`d, the command passes no `--ignored`, and the job sets no
+    # PARITY_* variable, so the service was never dialled. The DB legs stay in `rust-checks`
+    # (`Storage parity against Postgres`, `Daemon store against Postgres`).
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1.17.0
+      # cargo-tarpaulin, not cargo-llvm-cov: on ubuntu-latest the rustup `llvm-profdata`
+      # died SIGILL inside libLLVM while merging the profile (run 48338904336), so the
+      # report step could never finish there. tarpaulin's llvm backend still compiles with
+      # `-Cinstrument-coverage`, but it merges the `.profraw` files itself: 0.38.1 depends
+      # on llvm_profparser 0.16, which parses the profile in-process and spawns no binary
+      # (tarpaulin 0.38.1's only `Command::new` calls are rustc, cargo, git and the test
+      # binaries). So the `llvm-profdata` that crashed is never run and no
+      # `llvm-tools-preview` component is needed. The ptrace backend was tried first and
+      # died in CI (run 48344594083: `ESRCH: No such process` after a traced test process
+      # vanished), so `--engine llvm` is named rather than left to Auto.
+      # The version is pinned through install-action's own manifest (a 0.38.1 entry,
+      # prebuilt musl tarball) — no compiler is spent installing it.
+      - name: Install cargo-tarpaulin
+        uses: taiki-e/install-action@v2.90.17
+        with:
+          tool: cargo-tarpaulin@0.38.1
+      - name: cargo-tarpaulin version
+        run: cargo tarpaulin --version
+      # tarpaulin creates --output-dir itself (measured), but the report path is the
+      # guard's contract and the mkdir costs one process.
+      # The set and features are the `Tests` step's in `rust-checks` (`cargo test --locked
+      # --workspace --all-features`); change the two together. tarpaulin runs only
+      # non-ignored tests, so the `#[ignore]`d DB targets stay in `rust-checks`'
+      # `--ignored` legs and read as uncovered here: this report is a baseline, not a gate.
+      # `--workspace` is restored. The umask-0400 child of the admin staging test no longer
+      # inherits LLVM_PROFILE_FILE (`is_child_under_umask` in `crates/nostream-admin/src/state.rs`
+      # scrubs it), so its `.profraw` cannot land with the owner read bit cleared
+      # (`0666 & ~0400 = 0266`) and tarpaulin's in-process merger keeps the whole report. The
+      # test is no longer excluded from the run.
+      # `--timeout 180` is kept as shipped. It answered a real watchdog (run 48347570743:
+      # 60.014 s without a response from `import_cli`'s
+      # `an_unreachable_database_fails_and_claims_no_success`); the margin costs nothing.
+      - name: Coverage (lcov)
+        run: |
+          set -eu
+          mkdir -p .coverage/rust
+          cargo tarpaulin --locked --engine llvm --workspace --all-features --timeout 180 --out Lcov --output-dir .coverage/rust
+      # The report existing is the gate. Without this step, a dropped `--out Lcov`, a
+      # changed `--output-dir`, or a run that writes no report leaves the upload warning
+      # instead of failing. `SF:` count, not "tests ran": nostream-scan runs 0 tests and
+      # still emits a record.
+      # The same step makes every `SF:` workspace-relative. tarpaulin writes the absolute
+      # path it compiled, and Coveralls answers "Nothing to report" (exit 1) for records
+      # outside the repository — measured on run 48354810183, 151 records, all absolute.
+      # The count check is the guard: a record that cannot be rewritten fails here rather
+      # than vanishing from the upload.
+      - name: Coverage report exists
+        run: |
+          set -eu
+          test -s .coverage/rust/lcov.info
+          files=$(grep -c '^SF:' .coverage/rust/lcov.info || true)
+          echo "lcov records: $files"
+          test "$files" -gt 0
+          prefixed=$(grep '^SF:' .coverage/rust/lcov.info | grep -c "^SF:$GITHUB_WORKSPACE/" || true)
+          if [ "$prefixed" -ne "$files" ]; then
+            echo "lcov has $((files - prefixed)) of $files records outside $GITHUB_WORKSPACE" >&2
+            exit 1
+          fi
+          sed "s|^SF:$GITHUB_WORKSPACE/|SF:|" .coverage/rust/lcov.info > .coverage/rust/lcov.rel.info
+          mv .coverage/rust/lcov.rel.info .coverage/rust/lcov.info
+          grep -m1 '^SF:' .coverage/rust/lcov.info
+      - name: Upload the Rust coverage report
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: rust-coverage-lcov
+          path: .coverage/rust/lcov.info
+      # No Coveralls upload, and the reason is measured rather than preferred. Coveralls keeps
+      # one build per workflow run: the TS unit upload now uses that build without a parallel
+      # group, and an upload from this job would need its own service id or a merged lcov
+      # file. An upload from this job previously arrived after the close and was refused —
+      # run 48359396514: "Can't add a job to a build that is already closed" (HTTP 422), the
+      # same build carrying the TS jobs; with absolute `SF:` paths it answered "Nothing to
+      # report" instead (run 48354810183). The report is measured, guarded and uploaded as an
+      # artifact; the total is in the job summary. See #1465.
+      - name: Coverage summary
+        run: |
+          set -euo pipefail
+          # Record-aware: every SF: must open exactly one record that carries one LF: and one
+          # LH: with LH <= LF, or the step fails. A bare sum would print a plausible number for
+          # a truncated report. `pipefail` matters: without it `tee` is the pipeline's status
+          # and the awk's exit 1 is discarded (measured: empty file, step exit 0, 0-byte summary).
+          awk -F: '
+            /^SF:/           { if (inrec) bad=1; inrec=1; lf=0; lh=0; haslf=0; haslh=0; next }
+            /^LF:/           { if (haslf) bad=1; lf=$2; haslf=1; next }
+            /^LH:/           { if (haslh) bad=1; lh=$2; haslh=1; next }
+            /^end_of_record/ { if (!haslf || !haslh || lh > lf) bad=1
+                               tlf += lf; tlh += lh; inrec=0; next }
+            END { if (inrec) bad=1
+                  if (bad || tlf == 0) { print "lcov lines missing or inconsistent" > "/dev/stderr"; exit 1 }
+                  printf "lines: %d/%d (%.2f%%)\n", tlh, tlf, 100 * tlh / tlf }' .coverage/rust/lcov.info | tee -a "$GITHUB_STEP_SUMMARY"
 
   kani-proofs:
     name: Kani proofs
@@ -354,11 +530,11 @@ jobs:
       - name: Format, which covers the file Linux cannot reach
         run: cargo fmt --all --check
       - name: CLI builds on Windows
-        run: cargo build -p nostream-cli --no-default-features
+        run: cargo build --locked -p nostream-cli --no-default-features
       - name: CLI refuses the migration on Windows
-        run: cargo test -p nostream-cli --no-default-features --test migrate_cli_unsupported
+        run: cargo test --locked -p nostream-cli --no-default-features --test migrate_cli_unsupported
       - name: CLI surface on Windows
-        run: cargo test -p nostream-cli --no-default-features --test cli_surface_windows
+        run: cargo test --locked -p nostream-cli --no-default-features --test cli_surface_windows
 
   changeset-check:
     name: Changeset Required

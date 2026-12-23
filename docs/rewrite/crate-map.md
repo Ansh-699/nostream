@@ -23,11 +23,14 @@ $ git diff --name-status 242a3001..9c25d743 -- src | cut -f1 | sort | uniq -c
      62 M
 ```
 
-So of the capture's 298 modules, **296 are still in the tree and 2 were deleted**, and **61
-files were added** after the capture. 296 + 61 = 357 rows. The two deleted modules are named
-below rather than given rows, because a row's left column must resolve in this tree.
+So of the capture's 298 modules, **296 are still in the tree and 2 were deleted**, and **62
+files were added** after the capture. 296 + 62 = 358 rows. One of the 62 is a v3-`main`
+addition the capture-to-head window diff cannot produce — `src/utils/nip43-membership.ts`,
+which landed on `main` after the capture and is ported here by job 053. The two deleted
+modules are named below rather than given rows, because a row's left column must resolve in
+this tree.
 
-The 61 additions are not one wave: 20 under `src/utils/`, 13 controller factories, 12 admin
+The 62 additions are not one wave: 21 under `src/utils/`, 13 controller factories, 12 admin
 controllers, 4 `@types`, 3 NIP-77 handlers, and the rest single files (`src/utils/nip77.ts`,
 `src/utils/negentropy-sessions.ts`, `src/scripts/bench-gate.ts` and others). They are rows
 because a reader of the port meets them; they are a separate group because they were not
@@ -52,8 +55,8 @@ eight `crates/*/src/lib.rs` files whose crates have a TypeScript ancestor; brace
 directory tokens were expanded to their files. 305 of the 357 head files are named by a `lib.rs`
 block; the others are named here from a call site, an ADR, or a recorded reason.
 
-**Totals over the 357 rows**, by the crate named first in column 2: `nostream-admin` 91, `nostreamd` 14, `nostream-services` 38, `nostream-core` 39, `nostream-relay` 37, `nostream-cli` 22, `nostream-storage` 22, `nostream-config` 9; 85 rows
-name no crate because nothing replaced them. By class: `moved` 214, `split` 28,
+**Totals over the 358 rows**, by the crate named first in column 2: `nostream-admin` 91, `nostreamd` 14, `nostream-services` 38, `nostream-core` 39, `nostream-relay` 38, `nostream-cli` 22, `nostream-storage` 22, `nostream-config` 9; 85 rows
+name no crate because nothing replaced them. By class: `moved` 213, `split` 30,
 `type-only` 30, and 85 rows that are `not moved`, naming `#865` 19, `#867` 41, `#868` 1, `#1036` 15, `#1336` 9.
 
 ## How to read a row
@@ -98,7 +101,7 @@ The disposition's first word is the class, from the list the spec fixes:
 | `src/@types/event.ts` | `crates/nostream-core/src/event.rs` | `crates/nostream-core/src/lib.rs:10` | type-only |
 | `src/@types/invite-code.ts` | `crates/nostream-storage/src/repositories.rs` | `crates/nostream-storage/src/lib.rs:14-15` | type-only — declared in `repositories.rs`, implemented in `records.rs` |
 | `src/@types/invoice.ts` | `crates/nostream-storage/src/repositories.rs` | `crates/nostream-storage/src/lib.rs:14-15` | type-only — declared in `repositories.rs`, implemented in `records.rs` |
-| `src/@types/message-handlers.ts` | `crates/nostream-relay/src/lib.rs` | `crates/nostream-relay/src/lib.rs:16` | type-only |
+| `src/@types/message-handlers.ts` | `crates/nostream-relay/src/lib.rs` | `crates/nostream-relay/src/lib.rs:14` | type-only |
 | `src/@types/messages.ts` | `crates/nostream-core/src/messages.rs` | `crates/nostream-core/src/lib.rs:10` | type-only |
 | `src/@types/nip05.ts` | `crates/nostream-storage/src/repositories.rs` | `crates/nostream-storage/src/lib.rs:14-15` | type-only — declared in `repositories.rs`, implemented in `records.rs` |
 | `src/@types/notification-outbox.ts` | `crates/nostream-storage/src/repositories.rs` | `crates/nostream-storage/src/lib.rs:14-15` | type-only — declared in `repositories.rs`, implemented in `records.rs` |
@@ -108,7 +111,7 @@ The disposition's first word is the class, from the list the spec fixes:
 | `src/@types/repositories.ts` | `crates/nostream-storage/src/repositories.rs` | `crates/nostream-storage/src/lib.rs:14` | type-only |
 | `src/@types/services.ts` | `crates/nostream-services/src/services/mod.rs` | `crates/nostream-services/src/lib.rs:16` | type-only |
 | `src/@types/settings.ts` | `crates/nostream-config/src/settings.rs` | `crates/nostream-config/src/lib.rs:8` | type-only |
-| `src/@types/subscription.ts` | `crates/nostream-relay/src/connection.rs` | `crates/nostream-relay/src/lib.rs:16`, `crates/nostream-relay/src/connection.rs:29` | type-only — `Subscription` lives in the relay's connection module |
+| `src/@types/subscription.ts` | `crates/nostream-relay/src/connection.rs` | `crates/nostream-relay/src/lib.rs:14`, `crates/nostream-relay/src/connection.rs:29` | type-only — `Subscription` lives in the relay's connection module |
 | `src/@types/tor.ts` | `crates/nostreamd/src/lib.rs` | `crates/nostreamd/src/lib.rs:13` | type-only |
 | `src/@types/user.ts` | `crates/nostream-storage/src/repositories.rs` | `crates/nostream-storage/src/lib.rs:14-15` | type-only — declared in `repositories.rs`, implemented in `records.rs` |
 | `src/@types/utils.ts` | `crates/nostream-core/src/lib.rs` | `crates/nostream-core/src/lib.rs:11` | type-only |
@@ -171,7 +174,7 @@ The disposition's first word is the class, from the list the spec fixes:
 | `src/controllers/admin/post-notification-test-controller.ts` | `crates/nostream-admin/src/controllers/post_notification_test.rs` | `crates/nostream-admin/src/lib.rs:12` | moved |
 | `src/controllers/admin/post-settings-restore-controller.ts` | `crates/nostream-admin/src/controllers/post_settings_restore.rs` | `crates/nostream-admin/src/lib.rs:12` | moved |
 | `src/controllers/admin/post-settings-validate-controller.ts` | `crates/nostream-admin/src/controllers/post_settings_validate.rs` | `crates/nostream-admin/src/lib.rs:12` | moved |
-| `src/controllers/admission/get-admission-check-controller.ts` | `crates/nostream-relay/src/relay.rs` | `crates/nostream-relay/src/lib.rs:12` | moved |
+| `src/controllers/admission/get-admission-check-controller.ts` | `crates/nostream-relay/src/relay.rs` | `crates/nostream-relay/src/lib.rs:11` | moved |
 | `src/controllers/callbacks/lnbits-callback-controller.ts` | — | `crates/nostream-services/src/controllers/callback_controller.rs:5` | not moved (#867) — dropped: only the Phase 2 stub exists |
 | `src/controllers/callbacks/nodeless-callback-controller.ts` | — | `crates/nostream-services/src/controllers/callback_controller.rs:5` | not moved (#867) — dropped: only the Phase 2 stub exists |
 | `src/controllers/callbacks/opennode-callback-controller.ts` | — | `crates/nostream-services/src/controllers/callback_controller.rs:5` | not moved (#867) — dropped: only the Phase 2 stub exists |
@@ -192,7 +195,7 @@ The disposition's first word is the class, from the list the spec fixes:
 | `src/factories/controllers/get-admin-settings-backups-controller-factory.ts` | `crates/nostream-admin/src/controllers/get_settings_backups.rs` | `crates/nostream-admin/src/controllers/get_settings_backups.rs:2` | moved |
 | `src/factories/controllers/get-admin-settings-controller-factory.ts` | `crates/nostream-admin/src/controllers/get_settings.rs` | `crates/nostream-admin/src/controllers/get_settings.rs:2` | moved |
 | `src/factories/controllers/get-admin-settings-schema-controller-factory.ts` | `crates/nostream-admin/src/controllers/get_settings_schema.rs` | `crates/nostream-admin/src/controllers/get_settings_schema.rs:2` | moved |
-| `src/factories/controllers/get-admission-check-controller-factory.ts` | `crates/nostream-relay/src/limits.rs` | `crates/nostream-relay/src/lib.rs:12-13` | moved — the limiter and the cap; the factory has no module |
+| `src/factories/controllers/get-admission-check-controller-factory.ts` | `crates/nostream-relay/src/limits.rs` | `crates/nostream-relay/src/lib.rs:11-12` | moved — the limiter and the cap; the factory has no module |
 | `src/factories/controllers/get-invoice-controller-factory.ts` | — | `crates/nostream-services/src/controllers/invoice_controller.rs:5` | not moved (#867) — dropped: it composes a controller that is a stub |
 | `src/factories/controllers/get-invoice-status-controller-factory.ts` | — | `crates/nostream-services/src/controllers/invoice_controller.rs:5` | not moved (#867) — dropped: it composes a controller that is a stub |
 | `src/factories/controllers/lnbits-callback-controller-factory.ts` | — | `crates/nostream-services/src/controllers/callback_controller.rs:5` | not moved (#867) — dropped: it composes a controller that is a stub |
@@ -209,11 +212,11 @@ The disposition's first word is the class, from the list the spec fixes:
 | `src/factories/controllers/zebedee-callback-controller-factory.ts` | — | `crates/nostream-services/src/controllers/callback_controller.rs:5` | not moved (#867) — dropped: it composes a controller that is a stub |
 | `src/factories/dvm-orchestrator-worker-factory.ts` | `crates/nostreamd/src/lib.rs` | `crates/nostreamd/src/lib.rs:14` | moved |
 | `src/factories/event-repository-factory.ts` | `crates/nostream-storage/src/lib.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-storage/src/lib.rs:16`, `crates/nostreamd/src/lib.rs:14` | split — the repository; the daemon composes it |
-| `src/factories/event-strategy-factory.ts` | `crates/nostream-relay/src/lib.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-relay/src/lib.rs:17`, `crates/nostreamd/src/lib.rs:14` | split — the registry; the daemon composes it |
+| `src/factories/event-strategy-factory.ts` | `crates/nostream-relay/src/lib.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-relay/src/lib.rs:15`, `crates/nostreamd/src/lib.rs:14` | split — the registry; the daemon composes it |
 | `src/factories/logger-factory.ts` | `crates/nostreamd/src/lib.rs` | `crates/nostreamd/src/lib.rs:14` | moved |
 | `src/factories/maintenance-service-factory.ts` | `crates/nostream-services/src/services/maintenance_service.rs` | `crates/nostream-services/src/services/maintenance_service.rs:1` | moved — the constructor; the factory has no module |
 | `src/factories/maintenance-worker-factory.ts` | `crates/nostreamd/src/lib.rs` | `crates/nostreamd/src/lib.rs:14` | moved |
-| `src/factories/message-handler-factory.ts` | `crates/nostream-relay/src/lib.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-relay/src/lib.rs:17`, `crates/nostreamd/src/lib.rs:14` | split — the registry; the daemon composes it |
+| `src/factories/message-handler-factory.ts` | `crates/nostream-relay/src/lib.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-relay/src/lib.rs:15`, `crates/nostreamd/src/lib.rs:14` | split — the registry; the daemon composes it |
 | `src/factories/notification-outbox-service-factory.ts` | `crates/nostream-services/src/services/notification_outbox_service.rs` | `crates/nostream-services/src/services/notification_outbox_service.rs:1` | moved — the constructor; the factory has no module |
 | `src/factories/payments-processor-factory.ts` | `crates/nostream-services/src/payments/processors/mod.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-services/src/lib.rs:13`, `crates/nostreamd/src/lib.rs:14` | split — the selection; the daemon composes it |
 | `src/factories/payments-processors/lnbits-payments-processor-factory.ts` | `crates/nostream-services/src/payments/processors/lnbits.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-services/src/lib.rs:13`, `crates/nostreamd/src/lib.rs:14` | split — the processor; the daemon composes it |
@@ -223,11 +226,11 @@ The disposition's first word is the class, from the list the spec fixes:
 | `src/factories/payments-processors/opennode-payments-processor-factory.ts` | `crates/nostream-services/src/payments/processors/opennode.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-services/src/lib.rs:13`, `crates/nostreamd/src/lib.rs:14` | split — the processor; the daemon composes it |
 | `src/factories/payments-processors/zebedee-payments-processor-factory.ts` | `crates/nostream-services/src/payments/processors/zebedee.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-services/src/lib.rs:13`, `crates/nostreamd/src/lib.rs:14` | split — the processor; the daemon composes it |
 | `src/factories/payments-service-factory.ts` | `crates/nostream-services/src/services/payments_service.rs` | `crates/nostream-services/src/services/payments_service.rs:1` | moved — the constructor; the factory has no module |
-| `src/factories/rate-limiter-factory.ts` | `crates/nostream-relay/src/lib.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-relay/src/lib.rs:17`, `crates/nostreamd/src/lib.rs:14` | split — the limiter; the daemon composes it |
+| `src/factories/rate-limiter-factory.ts` | `crates/nostream-relay/src/lib.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-relay/src/lib.rs:16`, `crates/nostreamd/src/lib.rs:14` | split — the limiter; the daemon composes it |
 | `src/factories/relay-monitor-worker-factory.ts` | — | `crates/nostreamd/src/lib.rs:37-38` | not moved (#865) — dropped: it composes the probe worker #865 does not register |
 | `src/factories/settings-factory.ts` | `crates/nostream-config/src/settings.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-config/src/lib.rs:12`, `crates/nostreamd/src/lib.rs:14` | split — the loaded value; the daemon owns it |
 | `src/factories/web-app-factory.ts` | `crates/nostreamd/src/lib.rs` | `crates/nostreamd/src/lib.rs:14` | moved |
-| `src/factories/websocket-adapter-factory.ts` | `crates/nostream-relay/src/lib.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-relay/src/lib.rs:17`, `crates/nostreamd/src/lib.rs:14` | split — the transport; the daemon binds it |
+| `src/factories/websocket-adapter-factory.ts` | `crates/nostream-relay/src/lib.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-relay/src/lib.rs:16`, `crates/nostreamd/src/lib.rs:14` | split — the transport; the daemon binds it |
 | `src/factories/worker-factory.ts` | `crates/nostreamd/src/lib.rs` | `crates/nostreamd/src/lib.rs:14` | moved |
 | `src/factories/wot-graph-service-factory.ts` | `crates/nostream-services/src/services/wot_graph_service.rs` | `crates/nostream-services/src/services/wot_graph_service.rs:1` | moved — the constructor; the factory has no module |
 | `src/handlers/auth-message-handler.ts` | `crates/nostream-relay/src/handlers/auth.rs` | `crates/nostream-relay/src/lib.rs:8` | moved |
@@ -274,7 +277,7 @@ The disposition's first word is the class, from the list the spec fixes:
 | `src/payments-processors/nwc-payments-processor.ts` | `crates/nostream-services/src/lib.rs` | `crates/nostream-services/src/lib.rs:12` | moved |
 | `src/payments-processors/opennode-payments-processor.ts` | `crates/nostream-services/src/payments/processors/opennode.rs` | `crates/nostream-services/src/lib.rs:12` | moved |
 | `src/payments-processors/zebedee-payments-processor.ts` | `crates/nostream-services/src/payments/processors/zebedee.rs` | `crates/nostream-services/src/lib.rs:12` | moved |
-| `src/relay-broadcast/redis-relay-broadcast-fanout.ts` | — | `crates/nostream-relay/src/broadcast.rs:15-27` | not moved (#865) — dropped: `broadcast.rs` is a Phase 1 stub and carries no behaviour |
+| `src/relay-broadcast/redis-relay-broadcast-fanout.ts` | — | `crates/nostream-relay/src/lib.rs:32-35` | not moved (#865) — dropped: cross-worker Redis broadcast stub removed (#1313); in-process fan-out uses `Relay::hub` |
 | `src/repositories/dvm-job-repository.ts` | `crates/nostream-storage/src/repositories.rs` | `crates/nostream-storage/src/lib.rs:8` | moved |
 | `src/repositories/event-repository.ts` | `crates/nostream-storage/src/repositories.rs` | `crates/nostream-storage/src/lib.rs:8` | moved |
 | `src/repositories/invite-code-repository.ts` | `crates/nostream-storage/src/repositories.rs` | `crates/nostream-storage/src/lib.rs:8` | moved |
@@ -285,7 +288,7 @@ The disposition's first word is the class, from the list the spec fixes:
 | `src/repositories/report-repository.ts` | `crates/nostream-storage/src/repositories.rs` | `crates/nostream-storage/src/lib.rs:8` | moved |
 | `src/repositories/user-repository.ts` | `crates/nostream-storage/src/repositories.rs` | `crates/nostream-storage/src/lib.rs:8` | moved |
 | `src/routes/admin/index.ts` | `crates/nostream-admin/src/lib.rs` | `crates/nostream-admin/src/lib.rs:12` | moved |
-| `src/routes/admissions/index.ts` | `crates/nostream-relay/src/lib.rs` | `crates/nostream-relay/src/lib.rs:13` | moved |
+| `src/routes/admissions/index.ts` | `crates/nostream-relay/src/lib.rs` | `crates/nostream-relay/src/lib.rs:12` | moved |
 | `src/routes/callbacks/index.ts` | — | `crates/nostream-services/src/controllers/callback_controller.rs:5` | not moved (#867) — dropped: only the Phase 2 stub exists |
 | `src/routes/index.ts` | `crates/nostreamd/src/lib.rs` | `crates/nostreamd/src/lib.rs:11` | moved |
 | `src/routes/invoices/index.ts` | — | `crates/nostream-services/src/controllers/invoice_controller.rs:5` | not moved (#867) — dropped: only the Phase 2 stub exists |
@@ -310,13 +313,13 @@ The disposition's first word is the class, from the list the spec fixes:
 | `src/services/operator-notification-service.ts` | `crates/nostream-services/src/services/operator_notification_service.rs` | `crates/nostream-services/src/lib.rs:10` | moved |
 | `src/services/payments-service.ts` | `crates/nostream-services/src/services/payments_service.rs` | `crates/nostream-services/src/lib.rs:10` | moved |
 | `src/services/wot-graph-service.ts` | `crates/nostream-services/src/services/wot_graph_service.rs` | `crates/nostream-services/src/lib.rs:10` | moved |
-| `src/telemetry/event-metrics.ts` | `crates/nostream-relay/src/metrics.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-relay/src/lib.rs:19`, `crates/nostreamd/src/lib.rs:12` | split — the counters; the daemon exports them |
+| `src/telemetry/event-metrics.ts` | `crates/nostream-relay/src/metrics.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-relay/src/lib.rs:17`, `crates/nostreamd/src/lib.rs:12` | split — the counters; the daemon exports them |
 | `src/telemetry/metrics.ts` | `crates/nostreamd/src/lib.rs` | `crates/nostreamd/src/lib.rs:12` | moved |
 | `src/tor/client.ts` | `crates/nostream-services/src/tor.rs` (`crates/nostreamd/src/lib.rs`) | `crates/nostream-services/src/lib.rs:14`, `crates/nostreamd/src/lib.rs:13` | split — the control-port client; the daemon spawns it |
 | `src/utils/adaptive-pow.ts` | `crates/nostream-core/src/adaptive_pow.rs` | `crates/nostream-core/src/lib.rs:12` | moved |
 | `src/utils/admin-grafana.ts` | `crates/nostream-admin/src/utils/grafana.rs` | `crates/nostream-admin/src/lib.rs:14` | moved |
 | `src/utils/admin-health.ts` | `crates/nostream-admin/src/utils/health.rs` | `crates/nostream-admin/src/lib.rs:14` | moved |
-| `src/utils/admin-metrics.ts` | `crates/nostream-relay/src/metrics.rs` (`crates/nostream-admin/src/lib.rs`) | `crates/nostream-relay/src/lib.rs:19`, `crates/nostream-admin/src/lib.rs:14` | split — the counters; admin renders the consult |
+| `src/utils/admin-metrics.ts` | `crates/nostream-relay/src/metrics.rs` (`crates/nostream-admin/src/lib.rs`) | `crates/nostream-relay/src/lib.rs:17`, `crates/nostream-admin/src/lib.rs:14` | split — the counters; admin renders the consult |
 | `src/utils/admin-notifications-settings.ts` | `crates/nostream-config/src/notifications.rs` (`crates/nostream-admin/src/lib.rs`) | `crates/nostream-config/src/lib.rs:11`, `crates/nostream-admin/src/lib.rs:14` | split — the settings family |
 | `src/utils/admin-password.ts` | `crates/nostream-admin/src/utils/password.rs` | `crates/nostream-admin/src/lib.rs:14` | moved |
 | `src/utils/admin-rate-limit.ts` | `crates/nostream-admin/src/utils/rate_limit.rs` | `crates/nostream-admin/src/lib.rs:14` | moved |
@@ -324,10 +327,10 @@ The disposition's first word is the class, from the list the spec fixes:
 | `src/utils/compression.ts` | `crates/nostream-core/src/lib.rs` | `crates/nostream-core/src/lib.rs:12` | moved |
 | `src/utils/event-store.ts` | `crates/nostream-storage/src/event_store.rs` | `crates/nostream-storage/src/lib.rs:11` | moved |
 | `src/utils/event.ts` | `crates/nostream-core/src/event.rs` | `crates/nostream-core/src/lib.rs:12` | moved |
-| `src/utils/ewma-rate-limiter.ts` | `crates/nostream-relay/src/limits.rs` | `crates/nostream-relay/src/lib.rs:14` | moved |
+| `src/utils/ewma-rate-limiter.ts` | `crates/nostream-relay/src/limits.rs` | `crates/nostream-relay/src/lib.rs:13` | moved |
 | `src/utils/filter.ts` | `crates/nostream-core/src/filter.rs` | `crates/nostream-core/src/lib.rs:13` | moved |
 | `src/utils/geohash.ts` | `crates/nostream-core/src/filter.rs` | `crates/nostream-core/src/filter.rs:16` | moved — the alphabet and the #g prefix rule |
-| `src/utils/hidden-content-cache.ts` | `crates/nostream-relay/src/hidden_content.rs` (`crates/nostream-storage/src/lib.rs`) | `crates/nostream-relay/src/lib.rs:14`, `crates/nostream-storage/src/lib.rs:11` | split — the mirror; storage owns the query |
+| `src/utils/hidden-content-cache.ts` | `crates/nostream-relay/src/hidden_content.rs` (`crates/nostream-storage/src/lib.rs`) | `crates/nostream-relay/src/lib.rs:13`, `crates/nostream-storage/src/lib.rs:11` | split — the mirror; storage owns the query |
 | `src/utils/html.ts` | `crates/nostream-admin/src/controllers/get_dashboard.rs` | `crates/nostream-admin/src/controllers/get_dashboard.rs:19-24` | moved — the only escape helper the tree needs, in the dashboard it renders |
 | `src/utils/http.ts` | `crates/nostream-core/src/lib.rs` (`crates/nostream-admin/src/lib.rs`) | `crates/nostream-core/src/lib.rs:14`, `crates/nostream-admin/src/lib.rs:15` | split — the request types; admin owns the response half |
 | `src/utils/invoice.ts` | `crates/nostream-services/src/invoice.rs` | `crates/nostream-services/src/lib.rs:17` | moved |
@@ -341,8 +344,8 @@ The disposition's first word is the class, from the list the spec fixes:
 | `src/utils/nip25.ts` | `crates/nostream-core/src/nip25.rs` | `crates/nostream-core/src/lib.rs:16` | moved |
 | `src/utils/nip42-session.ts` | `crates/nostream-core/src/nip42.rs` | `crates/nostream-core/src/lib.rs:17` | moved |
 | `src/utils/nip42.ts` | `crates/nostream-core/src/nip42.rs` | `crates/nostream-core/src/lib.rs:16` | moved |
-| `src/utils/nip43-invites.ts` | `crates/nostream-core/src/nip43.rs` | `crates/nostream-core/src/lib.rs:17` | moved |
-| `src/utils/nip43.ts` | `crates/nostream-core/src/nip43.rs` | `crates/nostream-core/src/lib.rs:17` | moved |
+| `src/utils/nip43-invites.ts` | `crates/nostream-core/src/nip43.rs` (`crates/nostream-relay/src/nip43_membership.rs`) | `crates/nostream-core/src/lib.rs:17`, `crates/nostream-relay/src/nip43_membership.rs:144-167` | split — `relay_self` is v3's `isRelaySelfConsistent`/`parseRelayPubkey`; the pure code parsing stays in core |
+| `src/utils/nip43.ts` | `crates/nostream-core/src/nip43.rs` (`crates/nostream-relay/src/nip43_membership.rs`) | `crates/nostream-core/src/lib.rs:17`, `crates/nostream-relay/src/nip43_membership.rs:144-167` | split — `relay_self` is v3's `isRelaySelfConsistent`/`parseRelayPubkey`; the builder and parsing stay in core |
 | `src/utils/nip44.ts` | `crates/nostream-core/src/nip44.rs` | `crates/nostream-core/src/lib.rs:18` | moved |
 | `src/utils/nip56.ts` | `crates/nostream-core/src/nip56.rs` | `crates/nostream-core/src/lib.rs:18` | moved |
 | `src/utils/nip65.ts` | — | `crates/nostream-core/src/nip65.rs:16` | not moved (#867) — dropped: the entry is a modelled type; the reader is a Phase 1 stub |
@@ -354,9 +357,9 @@ The disposition's first word is the class, from the list the spec fixes:
 | `src/utils/operator-notification-enqueue.ts` | `crates/nostream-services/src/services/operator_notification_service.rs` | `crates/nostream-services/src/services/operator_notification_service.rs:162` | moved |
 | `src/utils/prometheus-client.ts` | — | `crates/nostream-admin/src/utils/mod.rs:1-4` | not moved (#867) — dropped: the console's Prometheus query client has no counterpart |
 | `src/utils/proof-of-work.ts` | `crates/nostream-core/src/pow.rs` | `crates/nostream-core/src/lib.rs:21` | moved |
-| `src/utils/relay-broadcast-deduplicator.ts` | — | `crates/nostream-relay/src/broadcast.rs:24-27` | not moved (#865) — dropped: `broadcast.rs` is a Phase 1 stub and carries no behaviour |
-| `src/utils/relay-broadcast-message.ts` | — | `crates/nostream-relay/src/broadcast.rs:15-27` | not moved (#865) — dropped: `broadcast.rs` is a Phase 1 stub and carries no behaviour |
-| `src/utils/relay-broadcast-state.ts` | — | `crates/nostream-relay/src/broadcast.rs:15-27` | not moved (#865) — dropped: `broadcast.rs` is a Phase 1 stub and carries no behaviour |
+| `src/utils/relay-broadcast-deduplicator.ts` | — | `crates/nostream-relay/src/lib.rs:32-35` | not moved (#865) — dropped: cross-worker Redis broadcast stub removed (#1313); in-process fan-out uses `Relay::hub` |
+| `src/utils/relay-broadcast-message.ts` | — | `crates/nostream-relay/src/lib.rs:32-35` | not moved (#865) — dropped: cross-worker Redis broadcast stub removed (#1313); in-process fan-out uses `Relay::hub` |
+| `src/utils/relay-broadcast-state.ts` | — | `crates/nostream-relay/src/lib.rs:32-35` | not moved (#865) — dropped: cross-worker Redis broadcast stub removed (#1313); in-process fan-out uses `Relay::hub` |
 | `src/utils/relay-probe-snapshot.ts` | `crates/nostream-services/src/monitor.rs` | `crates/nostream-services/src/monitor.rs:13` | type-only |
 | `src/utils/relay-probe-targets.ts` | — | `crates/nostream-services/src/monitor.rs:2` | not moved (#865) — dropped: the module names the family and implements none of it |
 | `src/utils/relay-probe/dns-cache.ts` | — | `crates/nostream-services/src/monitor.rs:20` | not moved (#865) — dropped: the probe is a Phase 2 stub |
@@ -377,14 +380,14 @@ The disposition's first word is the class, from the list the spec fixes:
 | `src/utils/settings-redaction.ts` | `crates/nostream-config/src/settings.rs` | `crates/nostream-config/src/lib.rs:10` | moved |
 | `src/utils/settings.ts` | `crates/nostream-config/src/settings.rs` | `crates/nostream-config/src/lib.rs:9` | moved |
 | `src/utils/shutdown-state.ts` | `crates/nostream-core/src/lifecycle.rs` | `crates/nostream-core/src/lib.rs:22` | moved |
-| `src/utils/sliding-window-rate-limiter.ts` | `crates/nostream-relay/src/limits.rs` | `crates/nostream-relay/src/lib.rs:14` | moved |
+| `src/utils/sliding-window-rate-limiter.ts` | `crates/nostream-relay/src/limits.rs` | `crates/nostream-relay/src/lib.rs:13` | moved |
 | `src/utils/stream.ts` | — | `crates/nostream-core/src/lib.rs:22-24` | not moved (#1336) — dropped: the block claims it, but core holds no stream helper (`grep -rn 'stream_map' crates` prints nothing) |
 | `src/utils/template-cache.ts` | — | `crates/nostream-core/src/lib.rs:23` | not moved (#1336) — dropped: the block claims it, but no module caches a template |
 | `src/utils/transform.ts` | `crates/nostream-core/src/lib.rs` (`crates/nostream-services/src/lib.rs`) | `crates/nostream-core/src/lib.rs:23`, `crates/nostream-services/src/lib.rs:17` | split — the primitive; services owns the payment surface |
 | `src/utils/validation.ts` | `crates/nostream-core/src/validation.rs` | `crates/nostream-core/src/lib.rs:24` | moved |
 | `src/utils/wot-pow-policy.ts` | `crates/nostream-core/src/lib.rs` | `crates/nostream-core/src/lib.rs:24` | moved |
 
-## Added after the capture (61 rows)
+## Added after the capture (62 rows)
 
 These files did not exist at `242a3001`; each
 row has the same shape as the group above, and a disposition that postdates the capture
@@ -447,6 +450,7 @@ says so.
 | `src/utils/moderation-rate-limit-stats.ts` | — | `crates/nostream-admin/src/utils/mod.rs:1-4` | not moved (#867) — added-after-capture: the Redis-sorted-set stats panel has no Rust counterpart |
 | `src/utils/negentropy-sessions.ts` | `crates/nostream-core/src/negentropy.rs` | `crates/nostream-core/src/lib.rs:48` | moved — added after the capture |
 | `src/utils/nip05-reverification.ts` | `crates/nostream-admin/src/utils/nip05.rs` | `crates/nostream-admin/src/utils/nip05.rs:2` | moved — added after the capture |
+| `src/utils/nip43-membership.ts` | `crates/nostream-relay/src/nip43_membership.rs` | `crates/nostream-relay/src/lib.rs:58` | moved — added after the capture |
 | `src/utils/nip77.ts` | — | `crates/nostream-core/src/nip77.rs:19` | not moved (#1036) — added-after-capture: the session constants are unmodelled; the frame encoder is a Phase 1 stub |
 | `src/utils/ops-trust-notifications.ts` | — | `crates/nostream-config/src/notifications.rs:70-76` | not moved (#1036) — added-after-capture: dropped, the three toggles are modelled and the emitter is not |
 | `src/utils/peering-auth.ts` | — | `crates/nostream-config/src/settings.rs:805` | not moved (#1036) — added-after-capture: the settings model exists; the peer authenticator is #1036's |

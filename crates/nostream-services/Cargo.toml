@@ -13,23 +13,41 @@ nostream-core.workspace = true
 nostream-relay.workspace = true
 nostream-scan.workspace = true
 nostream-storage.workspace = true
+base64.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 hmac.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+percent-encoding.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 url.workspace = true
+webpki-roots.workspace = true
 
 [dev-dependencies]
 serde_yaml.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
+# The integration tests link the crate as a dependency, so the `testing` module is visible
+# to them only when their build enables the feature (ADR 0034, D45).
+nostream-services = { path = ".", features = ["testing"] }
+# The writer recovery test pauses an LMDB batch before it commits.
+nostream-storage = { workspace = true, features = ["testing"] }
+
+[features]
+# The test-support doubles, off by default and on for the tests that name them. The
+# forwarding is mandatory: this crate's testing module calls `nostream_relay::testing`.
+testing = ["nostream-relay/testing"]
 
 [lints]
 workspace = true

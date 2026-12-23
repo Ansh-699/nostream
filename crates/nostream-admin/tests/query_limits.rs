@@ -205,6 +205,24 @@ async fn moderation_stats_is_504_when_the_store_outlives_the_deadline() {
 }
 
 #[tokio::test]
+async fn moderation_stats_marks_absent_aggregates() {
+    let server = TestServer::start().await;
+    let cookie = server.login().await;
+    let response = server
+        .get_with("/admin/moderation/stats?windowHours=24", &cookie)
+        .await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    let body = response.json();
+    assert_eq!(body["aggregatesAvailable"], serde_json::json!(false));
+    assert_eq!(body["topPublishingPubkeys"], serde_json::json!([]));
+    assert_eq!(body["topClientIps"], serde_json::json!([]));
+    assert_eq!(
+        body["rateLimitHits"],
+        serde_json::json!({ "pubkeys": [], "ips": [] })
+    );
+}
+
+#[tokio::test]
 async fn moderation_actions_reject_an_unknown_action() {
     let server = TestServer::start().await;
     let cookie = server.login().await;
@@ -478,44 +496,95 @@ async fn health_reports_redis_absent_and_a_degraded_status() {
     let response = server.get_with("/admin/health", &cookie).await;
     assert_eq!(response.status, 200, "{}", response.text());
     let health = response.json();
-    assert_eq!(health["redis"]["ok"], false);
+    assert!(health.get("redis").is_none(), "{health}");
     assert_eq!(health["database"]["ok"], true);
-    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["status"], "ok");
     assert_eq!(health["worker"]["type"], "primary");
     assert!(health["uptimeSeconds"].is_number());
 }
 
 #[tokio::test]
 async fn workers_marks_a_published_heartbeat_fresh_and_an_unpublished_row_stale() {
-    let server =
-        TestServer::start_with(Fixture::default().with("nip66.enabled", serde_json::json!(true)))
-            .await;
+    let server = TestServer::start_with(
+        Fixture::default().with("dvm.workers", serde_json::json!([{ "command": "echo" }])),
+    )
+    .await;
+    let cookie = server.login().await;
+
+    let before = server.get_with("/admin/ops/workers", &cookie).await;
+    assert_eq!(before.status, 200, "{}", before.text());
+    let before_workers = before.json()["workers"].as_array().unwrap().clone();
+
+    let unpublished = before_workers
+        .iter()
+        .find(|worker| worker["type"] == "maintenance")
+        .expect("a maintenance row");
+    assert_eq!(unpublished["monitored"], true);
+    assert_eq!(
+        unpublished["stale"], true,
+        "no heartbeat was published for it"
+    );
+
+    let membership = before_workers
+        .iter()
+        .find(|worker| worker["type"] == "membership-list")
+        .expect("a membership-list row");
+    assert_eq!(membership["monitored"], false);
+    assert_eq!(membership["stale"], false);
+
+    let dvm = before_workers
+        .iter()
+        .find(|worker| worker["type"] == "dvm-orchestrator")
+        .expect("a dvm-orchestrator row");
+    assert_eq!(dvm["monitored"], false);
+    assert_eq!(dvm["stale"], false);
+
+    server.state.publish_heartbeat("maintenance", None);
+    let after = server.get_with("/admin/ops/workers", &cookie).await;
+    assert_eq!(after.status, 200, "{}", after.text());
+    let after_workers = after.json()["workers"].as_array().unwrap().clone();
+
+    let published = after_workers
+        .iter()
+        .find(|worker| worker["type"] == "maintenance")
+        .expect("a maintenance row");
+    assert_eq!(published["monitored"], true);
+    assert_eq!(published["stale"], false);
+    assert!(published["heartbeat"]["updatedAt"].is_string());
+}
+
+#[tokio::test]
+async fn workers_lists_only_the_registered_processes() {
+    let server = TestServer::start_with(
+        Fixture {
+            worker_count: Some(4),
+            ..Fixture::default()
+        }
+        .with("nip66.enabled", serde_json::json!(true))
+        .with("workers.count", serde_json::json!(2))
+        .with("dvm.workers", serde_json::json!([{ "command": "echo" }])),
+    )
+    .await;
     server.state.publish_heartbeat("maintenance", None);
     let cookie = server.login().await;
     let response = server.get_with("/admin/ops/workers", &cookie).await;
     assert_eq!(response.status, 200, "{}", response.text());
     let workers = response.json()["workers"].as_array().unwrap().clone();
 
-    let maintenance = workers
+    let types: Vec<&str> = workers
         .iter()
-        .find(|worker| worker["type"] == "maintenance")
-        .expect("a maintenance row");
-    assert_eq!(maintenance["monitored"], true);
-    assert_eq!(maintenance["stale"], false);
-    assert!(maintenance["heartbeat"]["updatedAt"].is_string());
-
-    let monitor = workers
-        .iter()
-        .find(|worker| worker["type"] == "relay-monitor")
-        .expect("a relay-monitor row");
-    assert_eq!(monitor["stale"], true, "no heartbeat was published for it");
-
-    let worker = workers
-        .iter()
-        .find(|worker| worker["type"] == "worker")
-        .expect("a client worker row");
-    assert_eq!(worker["monitored"], false);
-    assert_eq!(worker["stale"], false);
+        .filter_map(|worker| worker["type"].as_str())
+        .collect();
+    assert_eq!(
+        types,
+        vec!["maintenance", "membership-list", "dvm-orchestrator"]
+    );
+    assert_eq!(workers[1]["monitored"], false);
+    assert_eq!(workers[2]["index"], "0");
+    assert!(
+        workers.iter().all(|worker| worker["stale"] == false),
+        "no stale relay-monitor row when NIP-66 has no registered worker: {workers:?}"
+    );
 }
 
 #[tokio::test]

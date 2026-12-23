@@ -1,7 +1,7 @@
 //! `migrate pg-to-lmdb`: the copy of the Postgres store into an LMDB one.
 //!
 //! The seam is `nostream_storage::migration` — a paged read of each source table and an exact
-//! write of each row, neither of which the nine repository traits can express. This module owns
+//! write of each row, neither of which the ten repository traits can express. This module owns
 //! what the seam's caller owns: the manifest, the checksum, resume, the verification pass and
 //! the run's own measurement (`docs/rewrite/decisions/0013-pg-to-lmdb-migration.md`).
 //!
@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::io::Write;
 #[cfg(unix)]
@@ -18,10 +19,11 @@ use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use nostream_storage::migration::{MigratedTable, MigrationRow, MigrationSource, MigrationTarget};
-use nostream_storage::{LmdbBackend, PostgresBackend};
+use nostream_storage::{LmdbBackend, PostgresBackend, StorageError};
 use sha2::{Digest, Sha256};
 
 use crate::config::CommandOutput;
@@ -31,7 +33,7 @@ use crate::error::CliError;
 const MANIFEST_FILE: &str = "migration-manifest.json";
 
 /// The manifest format this tool writes.
-const MANIFEST_FORMAT: u32 = 1;
+const MANIFEST_FORMAT: u32 = 3;
 
 /// The options one run carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,15 +42,27 @@ pub struct MigrateOptions {
     pub target: PathBuf,
     /// Rows per batch, which is also the page size verify reads with.
     pub batch_size: usize,
-    /// Verify the target against its manifest and copy nothing.
+    /// Verify the store against the manifest and its recorded source counts, and copy nothing.
     pub verify: bool,
 }
 
 /// `migrate pg-to-lmdb`: the copy, or the verification pass when `verify` is set.
 #[cfg(unix)]
 pub fn run(options: MigrateOptions, out: &mut dyn Write) -> Result<CommandOutput, CliError> {
-    run_with(options, out, || {})
+    run_with(
+        options,
+        out,
+        || {},
+        postgres_source,
+        |root: &Path| root.to_path_buf(),
+    )
 }
+
+/// The boxed future a source provider returns: the source it dialled and built, as the trait
+/// object `migrate_with` accepts.
+#[cfg(unix)]
+type SourceFuture =
+    Pin<Box<dyn Future<Output = Result<Box<dyn MigrationSource>, CliError>> + Send>>;
 
 /// The command over a step injected between the target's pin and the root derived from it.
 ///
@@ -56,11 +70,17 @@ pub fn run(options: MigrateOptions, out: &mut dyn Write) -> Result<CommandOutput
 /// test reaches the interval between the pin and the store's open, which no request the command
 /// makes can block on — the same split `refuse_unsafe_target_for`'s `caller` makes for the uid
 /// branch.
+///
+/// Nothing redirects the copy's root either, so production answers the pin's root back unchanged;
+/// a test supplies a directory of its own, which is the only way the root the copy writes its
+/// manifest through becomes observable.
 #[cfg(unix)]
 fn run_with(
     options: MigrateOptions,
     out: &mut dyn Write,
     mut after_pin: impl FnMut(),
+    mut source: impl FnMut(bool) -> SourceFuture,
+    mut migrate_root: impl FnMut(&Path) -> PathBuf,
 ) -> Result<CommandOutput, CliError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -115,6 +135,28 @@ fn run_with(
         // reported rather than a database error. The writable open below follows it in this
         // process, which is why the check must not open the store itself.
         check_resume_store(existing.as_ref(), &options)?;
+        let has_resumable_store = existing
+            .as_ref()
+            .is_some_and(|manifest| manifest.records_progress());
+        let source = source(has_resumable_store).await?;
+        let pin = create_target(&options)?;
+        after_pin();
+        let root = pin.root();
+        let target = open_target(&root, &options.target).await?;
+        pin.verify(&options.target)?;
+        let root = migrate_root(&root);
+        migrate_with(source.as_ref(), &target, &root, &options, out).await
+    })
+}
+
+/// The command's source is always Postgres: nothing in the command names one, so production
+/// dials it and a test supplies a stub that answers without reaching the wire.
+///
+/// The bool is whether the manifest already on disk records progress, which decides whether a
+/// failed read is reported as resumable.
+#[cfg(unix)]
+fn postgres_source(has_resumable_store: bool) -> SourceFuture {
+    Box::pin(async move {
         // The source is named before it is dialled and probed before the copy: a run whose
         // `DB_URI` is unset would otherwise resolve to `postgres@localhost:5432/postgres` and
         // copy whatever that happens to hold, and one whose host is down would report the
@@ -124,20 +166,22 @@ fn run_with(
         // acquire timeout, so only a direct connection answers with the reason. Then the
         // master-only backend, because the copy reads the master and nothing else and a
         // replica that is down during a cutover must not stop it.
+        let source_failure = |error: &dyn std::fmt::Display| {
+            let failure =
+                CliError::Migrate(format!("could not read the source at {described}: {error}"));
+            if has_resumable_store {
+                as_resumable(failure)
+            } else {
+                failure
+            }
+        };
         PostgresBackend::probe_master_from_env(probe_budget())
             .await
-            .map_err(|error| {
-                CliError::Migrate(format!("could not read the source at {described}: {error}"))
-            })?;
-        let source = PostgresBackend::master_only_from_env().map_err(|error| {
-            CliError::Migrate(format!("could not read the source at {described}: {error}"))
-        })?;
-        let pin = create_target(&options)?;
-        after_pin();
-        let root = pin.root();
-        let target = open_target(&root, &options.target).await?;
-        pin.verify(&options.target)?;
-        migrate_with(&source, &target, &root, &options, out).await
+            .map_err(|error| source_failure(&error))?;
+        let source =
+            PostgresBackend::master_only_from_env().map_err(|error| source_failure(&error))?;
+        let source: Box<dyn MigrationSource> = Box::new(source);
+        Ok(source)
     })
 }
 
@@ -223,24 +267,41 @@ pub async fn migrate_with(
         if entry.complete {
             continue;
         }
+        // The source's own count, asked once before this table's first page: what verify
+        // requires the target's row count to equal.
+        let source_rows = source
+            .count_rows(table)
+            .await
+            .map_err(|error| as_resumable(table_failed(table, &error)))?;
         let mut rows = entry.rows;
         let mut sum = RowSum::from_hex(&entry.checksum)?;
         let mut after = decode_key(&entry.after)?;
+
+        // D13: what a resumed run continues from, printed before this table's first read.
+        if entry.records_progress() {
+            writeln!(
+                out,
+                "Resuming {} from {rows}/{source_rows} rows, after {}",
+                table.name(),
+                format_cursor(table, after.as_deref())
+            )
+            .map_err(write_failed)?;
+        }
 
         loop {
             let batch = source
                 .read_batch(table, after.as_deref(), options.batch_size)
                 .await
-                .map_err(|error| table_failed(table, &error))?;
+                .map_err(|error| as_resumable(table_failed(table, &error)))?;
             let count = batch.len();
             let written = target
                 .write_batch(&batch)
                 .await
-                .map_err(|error| table_failed(table, &error))?;
+                .map_err(|error| as_resumable(table_failed(table, &error)))?;
             measured = Some(started.elapsed());
 
             for row in &batch {
-                sum.add(row)?;
+                sum.add(row).map_err(as_resumable)?;
             }
             rows += written;
             total += written;
@@ -254,10 +315,22 @@ pub async fn migrate_with(
             let complete = count < options.batch_size;
             let entry = manifest.entry(table);
             entry.rows = rows;
+            entry.source_rows = source_rows;
             entry.checksum = sum.to_hex();
             entry.after = after.as_deref().map(hex::encode).unwrap_or_default();
             entry.complete = complete;
-            write_manifest(root, &options.target, &manifest)?;
+            write_manifest(root, &options.target, &manifest).map_err(as_resumable)?;
+
+            // D13: printed after the manifest write, so the numbers are the durable entry's.
+            if reports_progress(rows, written, complete) {
+                writeln!(
+                    out,
+                    "{}: {rows}/{source_rows} rows, after {}",
+                    table.name(),
+                    format_cursor(table, after.as_deref())
+                )
+                .map_err(write_failed)?;
+            }
 
             if complete {
                 break;
@@ -280,14 +353,20 @@ pub async fn migrate_with(
     )
     .map_err(write_failed)?;
 
+    // D13: the migration's own total, the sum its entries carry and a resume never resets,
+    // beside this run's — which the `Migrated` line above already states.
+    let migrated: u64 = manifest.tables.values().map(|entry| entry.rows).sum();
+    writeln!(out, "Migration total: {migrated} rows ({total} this run)").map_err(write_failed)?;
+
     Ok(CommandOutput::default())
 }
 
 /// The verification pass: fold each table in the store the way the copy folded it, and compare
-/// the nine entries with the manifest.
+/// the ten entries with the manifest.
 ///
 /// Every table is paged to its end, so a table longer than one page is read rather than cut at
-/// its first. The pass writes nothing to the store and never opens the source.
+/// its first. The pass writes nothing to the store and never opens the source; it proves the
+/// store matches the manifest, and that the copy read every source row the manifest recorded.
 ///
 /// `root` is the path the store and the manifest are read through: the target's own descriptor
 /// spelling where procfs answers, and the operator's path otherwise.
@@ -345,13 +424,20 @@ pub async fn verify_with(
             ));
         } else if !entry.complete {
             failures.push(format!("[{}] the manifest is incomplete", table.name()));
+        } else if rows != entry.source_rows {
+            failures.push(format!(
+                "[{}] source {} rows, target {rows} rows",
+                table.name(),
+                entry.source_rows
+            ));
         }
     }
 
     if failures.is_empty() {
         writeln!(
             out,
-            "Verified {} tables, {total} rows",
+            "Verified {} tables, {total} rows: the store matches the manifest, and the copy read \
+             every source row",
             MigratedTable::ALL.len()
         )
         .map_err(write_failed)?;
@@ -399,9 +485,7 @@ impl Manifest {
     /// so a fresh store beside it is honest; one that records progress is only meaningful
     /// beside the store the progress went into.
     fn records_progress(&self) -> bool {
-        self.tables
-            .values()
-            .any(|entry| entry.rows != 0 || !entry.after.is_empty() || entry.complete)
+        self.tables.values().any(TableEntry::records_progress)
     }
 
     /// This table's entry, as the empty one when the manifest carries none.
@@ -427,6 +511,12 @@ impl Manifest {
 struct TableEntry {
     /// The rows the table's batches have written.
     rows: u64,
+    /// The rows the source held when the copy first asked, its own `count(*)`.
+    ///
+    /// Defaulted so a manifest of the previous shape parses and is refused by its format
+    /// number rather than by a serde `missing field` error.
+    #[serde(default)]
+    source_rows: u64,
     /// The hex of the table's running row sum; sixty-four `0` characters when it is empty.
     checksum: String,
     /// The hex of the last written key; empty before the first batch.
@@ -435,10 +525,20 @@ struct TableEntry {
     complete: bool,
 }
 
+impl TableEntry {
+    /// Whether this entry records that a run did anything: a row written, a cursor moved, or the
+    /// table finished. The resume line asks it too, where the entry is incomplete by the skip
+    /// above it, so the two readings cannot drift.
+    fn records_progress(&self) -> bool {
+        self.rows != 0 || !self.after.is_empty() || self.complete
+    }
+}
+
 impl Default for TableEntry {
     fn default() -> Self {
         Self {
             rows: 0,
+            source_rows: 0,
             checksum: RowSum::default().to_hex(),
             after: String::new(),
             complete: false,
@@ -521,14 +621,40 @@ fn sum_words(limbs: &mut [u64; 4], words: &[[u8; 8]]) {
     }
 }
 
-/// A message about `root` rewritten to name the target the operator typed.
+/// A message about `root` rewritten to name the target the operator typed, with control
+/// characters in `target` escaped so a newline in `--target` cannot forge extra stderr lines.
 ///
 /// The root is the pin's descriptor spelling where procfs answers, and a descriptor number dies
 /// with this process and means nothing in the operator's shell: every message the command builds
 /// from a root-joined path passes through here first. Where the root is the target itself — no
-/// procfs, or a caller that opens the operator's own path — this replaces the text with itself.
+/// procfs, or a caller that opens the operator's own path — this still leaves the escaped
+/// target in place.
 fn operator_message(message: String, root: &Path, target: &Path) -> String {
-    message.replace(&root.display().to_string(), &target.display().to_string())
+    let escaped_root = nostream_storage::error::EscapedPath(root).to_string();
+    let escaped_target = nostream_storage::error::EscapedPath(target).to_string();
+    let raw_root = root.display().to_string();
+    if raw_root == escaped_root {
+        return message.replace(&escaped_root, &escaped_target);
+    }
+    // One left-to-right pass over the original. A message may carry either spelling of the
+    // root, and a root ending in a literal backslash makes the raw spelling a prefix of the
+    // escaped one — so the longest spelling wins at each position and nothing already
+    // replaced is ever scanned again. Replacing twice would double that backslash.
+    let mut rewritten = String::with_capacity(message.len());
+    let mut rest = message.as_str();
+    loop {
+        let next = [escaped_root.as_str(), raw_root.as_str()]
+            .iter()
+            .filter_map(|needle| Some((rest.find(needle)?, needle.len())))
+            .min_by_key(|(at, len)| (*at, usize::MAX - len));
+        let Some((at, len)) = next else {
+            rewritten.push_str(rest);
+            return rewritten;
+        };
+        rewritten.push_str(&rest[..at]);
+        rewritten.push_str(&escaped_target);
+        rest = &rest[at + len..];
+    }
 }
 
 /// The manifest's path under a target root.
@@ -566,13 +692,14 @@ fn read_manifest(root: &Path, target: &Path) -> Result<Option<Manifest>, CliErro
         .map_err(|error| CliError::Migrate(shown(format!("{}: {error}", path.display()))))?;
     if manifest.format != MANIFEST_FORMAT {
         return Err(CliError::Migrate(shown(format!(
-            "{}: manifest format {} is not supported; this tool reads and writes {MANIFEST_FORMAT}",
+            "{}: manifest format {} is not supported; this tool reads and writes \
+             {MANIFEST_FORMAT}; restart on a fresh --target",
             path.display(),
             manifest.format
         ))));
     }
 
-    // A manifest is this tool's only when it describes all nine tables and the two it leaves
+    // A manifest is this tool's only when it describes all ten tables and the two it leaves
     // alone. `Manifest::get` answers an empty entry for a table the file does not name, so a
     // partial file would restart every table at `rows: 0` over a store of unknown contents and
     // skip R7's refusal entirely.
@@ -585,7 +712,7 @@ fn read_manifest(root: &Path, target: &Path) -> Result<Option<Manifest>, CliErro
         let missing: Vec<&str> = expected.difference(&named).copied().collect();
         let unknown: Vec<&str> = named.difference(&expected).copied().collect();
         return Err(CliError::Migrate(shown(format!(
-            "{}: the manifest does not name this tool's nine tables (missing: {}; unknown: {})",
+            "{}: the manifest does not name this tool's ten tables (missing: {}; unknown: {})",
             path.display(),
             named_list(&missing),
             named_list(&unknown)
@@ -651,21 +778,23 @@ fn write_manifest(root: &Path, target: &Path, manifest: &Manifest) -> Result<(),
 
     fs::rename(&temporary, &path)
         .map_err(|error| CliError::Migrate(shown(format!("{}: {error}", path.display()))))?;
-    sync_directory_of(&path, root, target)
+    sync_directory_of(&path, target)
 }
 
 /// Makes a rename inside a directory durable.
 ///
 /// A rename changes the directory, not the file, and an unsynced directory can lose that
 /// entry on power loss even though the file's own content was synced.
-fn sync_directory_of(path: &Path, root: &Path, target: &Path) -> Result<(), CliError> {
-    let shown = |message: String| operator_message(message, root, target);
+fn sync_directory_of(path: &Path, target: &Path) -> Result<(), CliError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let target_manifest = manifest_path(target);
+    let shown_parent = target_manifest.parent().unwrap_or_else(|| Path::new("."));
+    let display_parent = nostream_storage::error::EscapedPath(shown_parent);
     let directory = fs::File::open(parent)
-        .map_err(|error| CliError::Migrate(shown(format!("{}: {error}", parent.display()))))?;
+        .map_err(|error| CliError::Migrate(format!("{display_parent}: {error}")))?;
     directory
         .sync_all()
-        .map_err(|error| CliError::Migrate(shown(format!("{}: {error}", parent.display()))))
+        .map_err(|error| CliError::Migrate(format!("{display_parent}: {error}")))
 }
 
 /// The source the run reads, as the setting that named it: `db.internal:5432/nostream (from
@@ -806,34 +935,30 @@ fn probe_budget() -> Duration {
 /// before the store opens and runs this check again over what is then on disk.
 #[cfg(unix)]
 fn refuse_unsafe_target(options: &MigrateOptions) -> Result<(), CliError> {
-    refuse_unsafe_target_for(options, effective_uid())
-}
-
-/// The effective uid of this process, from `/proc/self/status`.
-///
-/// `std::fs` exposes a file's owner but not the caller's, and reading it here costs no
-/// dependency: this crate runs on Linux, where the kernel publishes it in one line.
-#[cfg(unix)]
-fn effective_uid() -> Option<u32> {
-    let status = fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find(|line| line.starts_with("Uid:"))?;
-    line.split_whitespace().nth(2)?.parse().ok()
+    let caller = nostream_storage::backend::effective_uid()
+        .map_err(|error| CliError::Migrate(error.to_string()))?;
+    refuse_unsafe_target_for(options, caller)
 }
 
 #[cfg(unix)]
 fn refuse_unsafe_target_for(options: &MigrateOptions, caller: Option<u32>) -> Result<(), CliError> {
-    for path in [&options.target, &store_path(&options.target)] {
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(CliError::Migrate(format!("{}: {error}", path.display())));
-            }
-        };
+    use nostream_storage::error::EscapedPath;
+
+    let target_probe = nostream_storage::backend::probe_path(&options.target);
+    if let Some(metadata) = match fs::symlink_metadata(&target_probe) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(CliError::Migrate(format!(
+                "{}: {error}",
+                EscapedPath(&options.target)
+            )));
+        }
+    } {
         if metadata.file_type().is_symlink() {
             return Err(CliError::Migrate(format!(
                 "{} is a symlink: the target must be the directory the copy lands in",
-                path.display()
+                EscapedPath(&options.target)
             )));
         }
         // The owner matters as much as the mode. A directory another user owns can be
@@ -847,7 +972,7 @@ fn refuse_unsafe_target_for(options: &MigrateOptions, caller: Option<u32>) -> Re
             return Err(CliError::Migrate(format!(
                 "{} is owned by uid {}, not by the user running the copy ({caller}): the target \
                  must be a directory that user owns",
-                path.display(),
+                EscapedPath(&options.target),
                 metadata.uid()
             )));
         }
@@ -855,7 +980,7 @@ fn refuse_unsafe_target_for(options: &MigrateOptions, caller: Option<u32>) -> Re
             return Err(CliError::Migrate(format!(
                 "{} is not a directory: --target takes the store root, and the environment is \
                  created under it",
-                path.display()
+                EscapedPath(&options.target)
             )));
         }
         let mode = metadata.permissions().mode();
@@ -863,11 +988,16 @@ fn refuse_unsafe_target_for(options: &MigrateOptions, caller: Option<u32>) -> Re
             return Err(CliError::Migrate(format!(
                 "{} is writable by group or other ({:04o}): the target must be a directory only \
                  its owner can write to",
-                path.display(),
+                EscapedPath(&options.target),
                 mode & 0o7777
             )));
         }
     }
+
+    let store_dir = store_path(&options.target);
+    nostream_storage::backend::verify_existing_store_dir_for(&store_dir, caller)
+        .map_err(|error| CliError::Migrate(error.to_string()))?;
+
     // The directory that holds the target decides whether the target itself can be replaced.
     // Write permission on a directory is what allows an entry in it to be renamed away and
     // another put in its place, and it takes no ownership of the entry to do it, so the mode is
@@ -883,13 +1013,13 @@ fn refuse_unsafe_target_for(options: &MigrateOptions, caller: Option<u32>) -> Re
             if metadata.file_type().is_symlink() {
                 return Err(CliError::Migrate(format!(
                     "{} is a symlink: the store's data file must be a regular file",
-                    store.display()
+                    EscapedPath(&store)
                 )));
             }
             if !metadata.is_file() {
                 return Err(CliError::Migrate(format!(
                     "{} is not a regular file: the store's data file must be one",
-                    store.display()
+                    EscapedPath(&store)
                 )));
             }
             if let Some(caller) = caller
@@ -897,14 +1027,17 @@ fn refuse_unsafe_target_for(options: &MigrateOptions, caller: Option<u32>) -> Re
             {
                 return Err(CliError::Migrate(format!(
                     "{} is owned by uid {}, not by the user running the copy ({caller})",
-                    store.display(),
+                    EscapedPath(&store),
                     metadata.uid()
                 )));
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
-            return Err(CliError::Migrate(format!("{}: {error}", store.display())));
+            return Err(CliError::Migrate(format!(
+                "{}: {error}",
+                EscapedPath(&store)
+            )));
         }
     }
 
@@ -944,9 +1077,9 @@ fn refuse_swappable_ancestry(target: &Path, caller: Option<u32>) -> Result<(), C
                         "{} is writable by group or other ({:04o}) and has no sticky bit: another \
                          user could replace {} before the store opens. Put the target under a \
                          directory only its owner can write to, or under one with the sticky bit",
-                        path.display(),
+                        nostream_storage::error::EscapedPath(&path),
                         mode & 0o7777,
-                        target.display()
+                        nostream_storage::error::EscapedPath(target)
                     )));
                 }
                 // The mode's blind spot: an ancestor's owner renames its entries whatever the
@@ -961,15 +1094,18 @@ fn refuse_swappable_ancestry(target: &Path, caller: Option<u32>) -> Result<(), C
                         "{} is owned by uid {}, neither the user running the copy ({caller}) nor \
                          root, so its owner could replace {} before the store opens. Put the \
                          target under a directory the caller or root owns",
-                        path.display(),
+                        nostream_storage::error::EscapedPath(&path),
                         metadata.uid(),
-                        target.display()
+                        nostream_storage::error::EscapedPath(target)
                     )));
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
-                return Err(CliError::Migrate(format!("{}: {error}", path.display())));
+                return Err(CliError::Migrate(format!(
+                    "{}: {error}",
+                    nostream_storage::error::EscapedPath(&path)
+                )));
             }
         }
 
@@ -1016,11 +1152,13 @@ struct TargetPin {
 #[cfg(unix)]
 impl TargetPin {
     fn pin(path: &Path) -> Result<Self, CliError> {
+        use nostream_storage::error::EscapedPath;
+
         let file = fs::File::open(path)
-            .map_err(|error| CliError::Migrate(format!("{}: {error}", path.display())))?;
+            .map_err(|error| CliError::Migrate(format!("{}: {error}", EscapedPath(path))))?;
         let metadata = file
             .metadata()
-            .map_err(|error| CliError::Migrate(format!("{}: {error}", path.display())))?;
+            .map_err(|error| CliError::Migrate(format!("{}: {error}", EscapedPath(path))))?;
         Ok(Self {
             handle: file,
             path: path.to_path_buf(),
@@ -1040,12 +1178,15 @@ impl TargetPin {
     }
 
     fn verify(&self, path: &Path) -> Result<(), CliError> {
-        let metadata = fs::symlink_metadata(path)
-            .map_err(|error| CliError::Migrate(format!("{}: {error}", path.display())))?;
+        use nostream_storage::error::EscapedPath;
+
+        let probe = nostream_storage::backend::probe_path(path);
+        let metadata = fs::symlink_metadata(&probe)
+            .map_err(|error| CliError::Migrate(format!("{}: {error}", EscapedPath(path))))?;
         if metadata.dev() != self.dev || metadata.ino() != self.ino {
             return Err(CliError::Migrate(format!(
                 "{} was replaced between check and open: expected inode {} on device {}, found inode {} on device {}",
-                path.display(),
+                EscapedPath(path),
                 self.ino,
                 self.dev,
                 metadata.ino(),
@@ -1088,7 +1229,12 @@ fn create_target(options: &MigrateOptions) -> Result<TargetPin, CliError> {
         .recursive(true)
         .mode(0o700)
         .create(&options.target)
-        .map_err(|error| CliError::Migrate(format!("{}: {error}", options.target.display())))?;
+        .map_err(|error| {
+            CliError::Migrate(format!(
+                "{}: {error}",
+                nostream_storage::error::EscapedPath(&options.target)
+            ))
+        })?;
 
     refuse_unsafe_target(options)?;
     TargetPin::pin(&options.target)
@@ -1105,7 +1251,13 @@ fn create_target(options: &MigrateOptions) -> Result<TargetPin, CliError> {
 
 /// The line and exit code a verify answers when the target has no manifest.
 fn no_manifest(target: &Path, out: &mut dyn Write) -> Result<CommandOutput, CliError> {
-    writeln!(out, "No manifest at {}", manifest_path(target).display()).map_err(write_failed)?;
+    let manifest = manifest_path(target);
+    writeln!(
+        out,
+        "No manifest at {}",
+        nostream_storage::error::EscapedPath(&manifest)
+    )
+    .map_err(write_failed)?;
     Ok(CommandOutput {
         lines: Vec::new(),
         exit_code: 1,
@@ -1114,12 +1266,14 @@ fn no_manifest(target: &Path, out: &mut dyn Write) -> Result<CommandOutput, CliE
 
 /// The line and exit code a verify answers when the target has a manifest but no store.
 fn no_store(options: &MigrateOptions, out: &mut dyn Write) -> Result<CommandOutput, CliError> {
+    let store = store_path(&options.target);
+    let manifest = manifest_path(&options.target);
     writeln!(
         out,
         "No store at {}: a re-run resumes once the store is back. To start over, use a fresh \
          --target, or remove {} and the store together",
-        store_path(&options.target).display(),
-        manifest_path(&options.target).display()
+        nostream_storage::error::EscapedPath(&store),
+        nostream_storage::error::EscapedPath(&manifest)
     )
     .map_err(write_failed)?;
     Ok(CommandOutput {
@@ -1184,11 +1338,13 @@ fn check_resume_store(
     options: &MigrateOptions,
 ) -> Result<(), CliError> {
     if existing.is_some_and(|manifest| manifest.records_progress()) && !store_present(options) {
+        let store = store_path(&options.target);
+        let manifest = manifest_path(&options.target);
         return Err(CliError::Migrate(format!(
             "No store at {}: the manifest records progress, so a re-run resumes once the store is \
              back. To start over, use a fresh --target, or remove {} and the store together",
-            store_path(&options.target).display(),
-            manifest_path(&options.target).display()
+            nostream_storage::error::EscapedPath(&store),
+            nostream_storage::error::EscapedPath(&manifest)
         )));
     }
     Ok(())
@@ -1206,15 +1362,28 @@ async fn open_target(root: &Path, target: &Path) -> Result<LmdbBackend, CliError
 
 /// Opens the store a verify reads, read-only and creating nothing (R8).
 async fn open_existing_target(root: &Path, target: &Path) -> Result<LmdbBackend, CliError> {
-    LmdbBackend::open_existing(root)
-        .await
-        .map_err(|error| CliError::Migrate(operator_message(error.to_string(), root, target)))
+    LmdbBackend::open_existing(root).await.map_err(|error| {
+        let mut message = operator_message(error.to_string(), root, target);
+        if matches!(&error, StorageError::OutdatedStore { .. }) {
+            message.push_str("; to discard this target instead, start over on a fresh --target");
+        }
+        CliError::Migrate(message)
+    })
 }
 
 /// A failure of one table's read or write, naming the table so an operator knows which row
 /// stopped the run.
 fn table_failed(table: MigratedTable, error: &dyn std::fmt::Display) -> CliError {
     CliError::Migrate(format!("{}: {error}", table.name()))
+}
+
+/// Marks a failure during a copy whose manifest remains intact on disk as resumable by re-running
+/// the same command.
+fn as_resumable(error: CliError) -> CliError {
+    match error {
+        CliError::Migrate(message) => CliError::MigrateResumable(message),
+        other => other,
+    }
 }
 
 /// One hex resume cursor, or `None` before the table's first batch.
@@ -1234,9 +1403,93 @@ fn write_failed(error: std::io::Error) -> CliError {
     CliError::Migrate(format!("unable to write the migration's output: {error}"))
 }
 
+/// The rows a table's progress line is throttled by: at the default batch of 1 000 that is one
+/// line per 100 batches. A 10 000 000-row table at that batch prints 102 lines — its first
+/// batch, 100 crossings of the stride and the read that completes it — where one line per batch
+/// would print 10 001; the completing read carries the last full batch's numbers, so the final
+/// two lines are identical.
+const PROGRESS_STRIDE: u64 = 100_000;
+
+/// Whether a batch earns a progress line: a table's first batch, one that carries its row count
+/// across a stride boundary, and the read that completes it — which is also the one read an
+/// empty table makes.
+fn reports_progress(rows: u64, written: u64, complete: bool) -> bool {
+    let crossed = rows / PROGRESS_STRIDE > (rows - written) / PROGRESS_STRIDE;
+    complete || (written > 0 && (rows == written || crossed))
+}
+
+/// A cursor as a progress line prints it: the manifest's hexadecimal spelling, `none` before the
+/// table's first batch, and `redacted` for a table whose key is a credential — `invite_codes`,
+/// whose key is the invite code itself (ADR 0013, D5), as `MigratedTable::key_is_credential`
+/// decides beside `name` and `key`.
+fn format_cursor(table: MigratedTable, after: Option<&[u8]>) -> String {
+    match after {
+        None => "none".to_owned(),
+        Some(_) if table.key_is_credential() => "redacted".to_owned(),
+        Some(key) => hex::encode(key),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    use nostream_storage::repositories::StorageFuture;
+
+    /// The four cases the copy's progress line is printed for, and the volume the stride is
+    /// chosen for: a 10 000 000-row table at the default batch of 1 000 prints one line for its
+    /// first batch, one per 100 000 rows, and one for the read that completes it — 102, not one
+    /// per batch.
+    #[test]
+    fn a_progress_line_is_reported_at_each_stride_boundary() {
+        assert!(reports_progress(0, 0, true), "an empty table reports");
+        assert!(
+            !reports_progress(0, 0, false),
+            "a read that wrote nothing does not"
+        );
+        assert!(
+            reports_progress(1, 1, false),
+            "a table's first batch reports"
+        );
+        assert!(
+            !reports_progress(2, 1, false),
+            "a batch inside the stride does not"
+        );
+        assert!(!reports_progress(PROGRESS_STRIDE - 1, 1, false));
+        assert!(
+            reports_progress(PROGRESS_STRIDE, 1, false),
+            "the crossing reports"
+        );
+        assert!(
+            reports_progress(PROGRESS_STRIDE + 500, 1_000, false),
+            "a batch that overshoots a boundary reports"
+        );
+        assert!(
+            !reports_progress(PROGRESS_STRIDE + 1, 1, false),
+            "a batch just past a boundary does not"
+        );
+        assert!(reports_progress(2 * PROGRESS_STRIDE, 1_000, false));
+        assert!(reports_progress(1, 1, true), "the completing read reports");
+
+        let mut reported = 0;
+        let mut rows = 0u64;
+        for _ in 0..10_000 {
+            rows += 1_000;
+            if reports_progress(rows, 1_000, false) {
+                reported += 1;
+            }
+        }
+        assert_eq!(
+            reported, 101,
+            "the first batch plus one line per stride crossing"
+        );
+        assert_eq!(rows, 10_000_000);
+        assert!(
+            reports_progress(rows, 0, true),
+            "the completing read is the 102nd line, carrying the last full batch's rows"
+        );
+    }
 
     /// A link where the data file belongs is followed by `is_file()` and by LMDB both, so the
     /// copy would read or write through it and heed would put `lock.mdb` beside the link's
@@ -1247,7 +1500,10 @@ mod tests {
     fn a_symlinked_data_file_is_refused() {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let store = directory.path().join("lmdb");
-        fs::create_dir(&store).expect("the store directory is made");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&store)
+            .expect("the store directory is made");
         let elsewhere = directory.path().join("elsewhere");
         fs::write(&elsewhere, b"not a store").expect("the target file is written");
         std::os::unix::fs::symlink(&elsewhere, store.join("data.mdb"))
@@ -1258,9 +1514,66 @@ mod tests {
             batch_size: 1_000,
             verify: true,
         };
-        let error = refuse_unsafe_target_for(&options, effective_uid())
-            .expect_err("a linked data file is refused");
+        let caller = nostream_storage::backend::effective_uid().expect("effective uid");
+        let error =
+            refuse_unsafe_target_for(&options, caller).expect_err("a linked data file is refused");
         assert!(error.to_string().contains("is a symlink"), "{error}");
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn operator_message_escapes_control_characters_in_translated_target() {
+        let root = Path::new("/proc/self/fd/9");
+        let target = Path::new("/tmp/mig\nforged: ok\x1b[31m");
+        let translated = operator_message(
+            "/proc/self/fd/9/lmdb: has mode 0755: the store directory must admit no group or \
+             other access (0700)"
+                .to_owned(),
+            root,
+            target,
+        );
+        assert_eq!(translated.lines().count(), 1, "{translated:?}");
+        assert!(!translated.chars().any(char::is_control), "{translated:?}");
+        assert!(translated.contains(r"/tmp/mig\nforged: ok\u{1b}[31m/lmdb"));
+
+        // `sync_directory_of` formats the operator-side manifest parent directly so interior `//`,
+        // trailing `/.`, and newlines stay escaped without exposing any pinned descriptor.
+        let missing = Path::new("/tmp/nostream-missing-dir-sync/a//mig\nforged/.");
+        let sync_error =
+            sync_directory_of(&manifest_path(Path::new("/proc/self/fd/999999")), missing)
+                .expect_err("nonexistent descriptor directory fails");
+        let sync_rendered = sync_error.to_string();
+        assert_eq!(sync_rendered.lines().count(), 1, "{sync_rendered:?}");
+        assert!(
+            !sync_rendered.chars().any(char::is_control),
+            "{sync_rendered:?}"
+        );
+        assert!(
+            sync_rendered.contains(r"/tmp/nostream-missing-dir-sync/a//mig\nforged:")
+                && !sync_rendered.contains("/proc/self/fd"),
+            "{sync_rendered:?}"
+        );
+    }
+
+    #[test]
+    fn operator_message_translates_a_root_with_a_literal_backslash_once() {
+        // No procfs: the root is the operator's own path, so both spellings overlap — the raw
+        // `/tmp/backup\` is a prefix of the escaped `/tmp/backup\\`. A second pass would match
+        // that prefix inside the already-translated text and leave three backslashes.
+        let root = Path::new("/tmp/backup\\");
+        let translated = operator_message(
+            "/tmp/backup\\\\/lmdb: has mode 0755: the store directory must admit no group or \
+             other access (0700)"
+                .to_owned(),
+            root,
+            root,
+        );
+        assert_eq!(
+            translated,
+            "/tmp/backup\\\\/lmdb: has mode 0755: the store directory must admit no group or \
+             other access (0700)"
+        );
+        assert!(!translated.contains(r"\\\"), "{translated:?}");
     }
 
     /// The directory's owner decides whether it can be swapped for another one, and it is
@@ -1286,8 +1599,9 @@ mod tests {
         let error = refuse_unsafe_target_for(&options, Some(other))
             .expect_err("a uid that does not own this directory is refused");
         assert!(error.to_string().contains("is owned by uid"), "{error}");
+        let caller = nostream_storage::backend::effective_uid().expect("effective uid");
         assert!(
-            refuse_unsafe_target_for(&options, effective_uid()).is_ok(),
+            refuse_unsafe_target_for(&options, caller).is_ok(),
             "the user who owns it is allowed, and /proc names them"
         );
     }
@@ -1309,16 +1623,17 @@ mod tests {
             verify: false,
         };
 
+        let caller = nostream_storage::backend::effective_uid().expect("effective uid");
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o777))
             .expect("the shared directory is opened");
-        let error = refuse_unsafe_target_for(&options, effective_uid())
+        let error = refuse_unsafe_target_for(&options, caller)
             .expect_err("a target a group or other user can swap is refused");
         assert!(error.to_string().contains("no sticky bit"), "{error}");
 
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777))
             .expect("the sticky bit is set");
         assert!(
-            refuse_unsafe_target_for(&options, effective_uid()).is_ok(),
+            refuse_unsafe_target_for(&options, caller).is_ok(),
             "a sticky holder is the shape /tmp has, and is allowed"
         );
     }
@@ -1406,11 +1721,19 @@ mod tests {
             0o700,
             "the target is private to its owner, whatever the umask says"
         );
-        assert_eq!(
-            Some(metadata.uid()),
-            effective_uid(),
-            "and it belongs to the user who ran the copy"
-        );
+        let caller = nostream_storage::backend::effective_uid().expect("effective uid");
+        if Path::new("/proc/self/status").exists() {
+            assert_eq!(
+                Some(metadata.uid()),
+                caller,
+                "and it belongs to the user who ran the copy"
+            );
+        } else {
+            assert_eq!(
+                caller, None,
+                "without /proc/self/status, effective_uid reports None"
+            );
+        }
     }
 
     /// The resume path's store check and the writable open that follows it run in one process,
@@ -1592,8 +1915,16 @@ mod tests {
     /// Copies an environment's files into a directory of their own, so the copy is an inode no
     /// environment in this process has opened: heed registers an environment by its canonical
     /// path, and a second open of one path with different flags is refused.
+    #[cfg(target_os = "linux")]
     #[allow(clippy::expect_used)]
     fn copy_store(from: &Path, into: &Path) {
+        #[cfg(unix)]
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(into)
+            .expect("the copied store directory is made");
+        #[cfg(not(unix))]
         fs::create_dir_all(into).expect("the copied store directory is made");
         for entry in fs::read_dir(from).expect("the store directory reads") {
             let entry = entry.expect("an entry reads");
@@ -1604,6 +1935,7 @@ mod tests {
     /// An environment with no rows and a manifest that records it complete, both written where
     /// the command is not going to look: a test copies them to its target, so what the command
     /// opens there is an inode this process has never opened.
+    #[cfg(target_os = "linux")]
     #[allow(clippy::expect_used)]
     fn prepared_migration() -> tempfile::TempDir {
         let prepared = tempfile::tempdir().expect("a temporary directory");
@@ -1631,6 +1963,7 @@ mod tests {
     ///
     /// The step also asserts that it ran: both tests below would pass on an unswapped target, so
     /// a deleted `after_pin()` call would leave them green and the seam unguarded.
+    #[cfg(target_os = "linux")]
     #[allow(clippy::expect_used)]
     fn run_over_a_swap(verify: bool) -> (CommandOutput, String) {
         let prepared = prepared_migration();
@@ -1658,6 +1991,8 @@ mod tests {
                 fs::rename(&target, &moved).expect("the target is renamed away");
                 copy_store(&prepared.path().join("lmdb"), &target.join("lmdb"));
             },
+            postgres_source,
+            |root: &Path| root.to_path_buf(),
         )
         .expect("the command answers rather than failing");
         assert!(
@@ -1680,7 +2015,7 @@ mod tests {
         let (output, text) = run_over_a_swap(true);
         assert_eq!(output.exit_code, 0, "got:\n{text}");
         assert!(
-            text.contains("Verified 9 tables"),
+            text.contains("Verified 10 tables"),
             "the arm read the store its pin names, got:\n{text}"
         );
     }
@@ -1693,8 +2028,135 @@ mod tests {
         let (output, text) = run_over_a_swap(false);
         assert_eq!(output.exit_code, 0, "got:\n{text}");
         assert!(
-            text.contains("Verified 9 tables"),
+            text.contains("Verified 10 tables"),
             "the arm read the store its pin names, got:\n{text}"
+        );
+    }
+
+    /// A source with no rows, supplied to the copy arm's swap test: the pin refuses the run
+    /// before `migrate_with` asks the source anything, so its answers are never served.
+    #[cfg(target_os = "linux")]
+    struct EmptySource;
+
+    #[cfg(target_os = "linux")]
+    impl MigrationSource for EmptySource {
+        fn count_rows<'a>(&'a self, _table: MigratedTable) -> StorageFuture<'a, u64> {
+            Box::pin(async move { Ok(0) })
+        }
+
+        fn read_batch<'a>(
+            &'a self,
+            _table: MigratedTable,
+            _after: Option<&'a [u8]>,
+            _limit: usize,
+        ) -> StorageFuture<'a, Vec<MigrationRow>> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+    }
+
+    /// The copy arm takes its own pin and then verifies the operator's path: under a
+    /// rename-and-recreate swap the store is opened through the pin's descriptor, so it lands in
+    /// the directory the pin holds, and `verify` then refuses the path that no longer denotes it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn the_copy_arm_reads_the_store_its_pin_names_rather_than_the_replacement() {
+        let temporary = tempfile::tempdir().expect("a temporary directory");
+        let target = temporary.path().join("target");
+        let moved = temporary.path().join("moved");
+
+        let stepped = std::cell::Cell::new(false);
+        let mut out = Vec::new();
+        let error = run_with(
+            MigrateOptions {
+                target: target.clone(),
+                batch_size: 1_000,
+                verify: false,
+            },
+            &mut out,
+            || {
+                stepped.set(true);
+                fs::rename(&target, &moved).expect("the target is renamed away");
+                fs::create_dir(&target).expect("the replacement is created");
+            },
+            |_has_resumable_store| {
+                let source: Box<dyn MigrationSource> = Box::new(EmptySource);
+                Box::pin(async move { Ok(source) })
+            },
+            |root: &Path| root.to_path_buf(),
+        )
+        .expect_err("the copy arm is refused by the pin under a swap");
+
+        assert!(
+            error
+                .to_string()
+                .contains("replaced between check and open"),
+            "{error}"
+        );
+        assert!(
+            fs::metadata(moved.join("lmdb").join("data.mdb")).is_ok(),
+            "the store landed in the directory the pin holds"
+        );
+        assert!(
+            fs::metadata(target.join("lmdb")).is_err(),
+            "and nothing was written into the replacement"
+        );
+        assert!(
+            stepped.get(),
+            "the command ran the step between the pin and the store's open"
+        );
+    }
+
+    /// The copy writes its manifest through the root the step supplies rather than the operator's
+    /// path: nothing renames the target, so the pin still verifies, and the step answers a
+    /// directory of its own — the store stays where the pin opened it while the manifest lands
+    /// under the root `migrate_with` was handed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn the_copy_arm_writes_its_manifest_through_the_root_migrate_with_receives() {
+        let temporary = tempfile::tempdir().expect("a temporary directory");
+        let target = temporary.path().join("target");
+        let moved = temporary.path().join("moved");
+        fs::create_dir(&moved).expect("the injected root is created");
+
+        let injected = std::cell::Cell::new(false);
+        let mut out = Vec::new();
+        let output = run_with(
+            MigrateOptions {
+                target: target.clone(),
+                batch_size: 1_000,
+                verify: false,
+            },
+            &mut out,
+            || {},
+            |_has_resumable_store| {
+                let source: Box<dyn MigrationSource> = Box::new(EmptySource);
+                Box::pin(async move { Ok(source) })
+            },
+            |_root: &Path| {
+                injected.set(true);
+                moved.clone()
+            },
+        )
+        .expect("the copy completes over an empty source");
+
+        assert_eq!(output.exit_code, 0, "the copy exits 0");
+        assert!(
+            fs::metadata(moved.join(MANIFEST_FILE)).is_ok(),
+            "the manifest landed under the root the copy was handed"
+        );
+        assert!(
+            fs::metadata(target.join(MANIFEST_FILE)).is_err(),
+            "and nothing was written beside the operator's path"
+        );
+        assert!(
+            fs::metadata(target.join("lmdb").join("data.mdb")).is_ok(),
+            "the store still landed through the pin"
+        );
+        assert!(
+            injected.get(),
+            "the copy arm asked for the root it writes through"
         );
     }
 }

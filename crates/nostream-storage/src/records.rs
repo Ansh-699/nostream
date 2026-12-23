@@ -12,8 +12,9 @@ use nostream_core::{Event, EventId, Kind, Pubkey};
 
 use crate::error::StorageError;
 use crate::repositories::{
-    DvmJobStatus, EventRecord, FieldUpdate, InvoiceStatus, InvoiceUnit, NotificationDeliveryStatus,
-    NotificationTargetType, OutboxStatus, ReportType,
+    DvmJobStatus, EventRecord, FieldUpdate, InvoicePurpose, InvoiceStatus, InvoiceUnit,
+    NotificationDeliveryStatus, NotificationTargetType, OutboxStatus, PeeringPaymentDirection,
+    PeeringPaymentStatus, ReportType,
 };
 
 // `#[derive(Default)]` would require `T: Default`, which a `FieldUpdate<DateTime<Utc>>` is
@@ -152,9 +153,15 @@ pub fn distinct_replacements(records: &[EventRecord]) -> Vec<&EventRecord> {
 /// `jsonb_build_array(pubkey, kind)` as `src/repositories/event-repository.ts:390-396`
 /// builds it: the pubkey hex string and the kind as a JSON number.
 pub fn default_deduplication(event: &Event) -> Vec<serde_json::Value> {
+    default_deduplication_for(&event.pubkey, event.kind)
+}
+
+/// The same value for one address, so a read that must build the writer's key does not have
+/// to hold an [`Event`].
+pub fn default_deduplication_for(pubkey: &Pubkey, kind: Kind) -> Vec<serde_json::Value> {
     vec![
-        serde_json::Value::String(event.pubkey.to_string()),
-        serde_json::Value::Number(serde_json::Number::from(event.kind.0)),
+        serde_json::Value::String(pubkey.to_string()),
+        serde_json::Value::Number(serde_json::Number::from(kind.0)),
     ]
 }
 
@@ -210,6 +217,25 @@ column_enum!(InvoiceStatus {
     Completed => "completed",
     Expired => "expired",
 } table "invoices", column "status");
+
+column_enum!(InvoicePurpose {
+    Admission => "admission",
+    Subscription => "subscription",
+    Peering => "peering",
+} table "invoices", column "purpose");
+
+column_enum!(PeeringPaymentDirection {
+    Sell => "sell",
+    Buy => "buy",
+} table "peering_payments", column "direction");
+
+column_enum!(PeeringPaymentStatus {
+    Unpaid => "unpaid",
+    Invoiced => "invoiced",
+    Active => "active",
+    RenewalPending => "renewal_pending",
+    Lapsed => "lapsed",
+} table "peering_payments", column "status");
 
 column_enum!(DvmJobStatus {
     Submitted => "submitted",

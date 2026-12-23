@@ -11,6 +11,7 @@
 //! | `a_secret_is_redacted` | `settings_get` masks the secret and leaves a non-secret path verbatim |
 //! | `an_unknown_key_is_dropped` | `settings_get` drops a key the defaults lack |
 //! | `a_set_writes_the_file_its_records_and_a_backup` | a write has the controller's four side effects and its body |
+//! | `a_container_write_echoes_no_secret` | a write above a secret answers and queues `***`, and the file keeps the value (#1193) |
 //! | `a_workers_change_is_restart_required` | the reload class is the path's own |
 //! | `a_sealed_path_is_refused` | a write-protected path answers the controller's body and writes nothing |
 //! | `a_null_value_is_a_validation_failure` | an explicit `null` reaches the validator |
@@ -23,7 +24,9 @@
 //! | `a_refused_criterion_never_reaches_the_store` | the refusal comes before the store: over the unwired store the argument error and offset ceiling answer, not `NotImplemented` |
 //! | `a_page_is_the_first_rows_oldest_first` | the payload is one order, and `limit` is its first N, with `truncated` marking a full page |
 //! | `a_full_default_page_is_marked_truncated` | a page the store's own bound cut says so |
-//! | `a_success_carries_one_copy_of_the_payload` | a success is in `structuredContent` only, never also as a text block |
+//! | `a_truncated_page_names_the_next_call` | every truncated `list_events` page carries `next`, and following it enumerates a 501-row store and tied timestamps once each |
+//! | `a_success_carries_one_copy_of_the_payload` | on `2025-06-18`+, a success is in `structuredContent` only, never also as a text block |
+//! | `a_pre_structured_client_receives_the_payload_as_text` | on pre-`2025-06-18` revisions (`2024-11-05`, `2025-03-26`), a success also carries the serialized JSON in `content` |
 //! | `the_settings_schema_forbids_what_the_handler_refuses` | the published schema and the handler agree on the two accepted shapes |
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -38,6 +41,7 @@ use nostream_mcp::{
     TOOL_SETTINGS_SET,
 };
 use nostream_storage::repositories::EventRepository;
+use rmcp::model::ProtocolVersion;
 use serde_json::{Value, json};
 
 fn ids(events: &[Value]) -> BTreeSet<String> {
@@ -203,7 +207,7 @@ async fn a_set_writes_the_file_its_records_and_a_backup() {
     assert_eq!(result.is_error, Some(false), "{}", text(&result));
     assert_eq!(
         payload(&result),
-        json!({ "ok": true, "path": "wot.enabled", "value": false, "reload": "hot-reload" })
+        json!({ "ok": true, "path": "wot.enabled", "value": false, "reload": "restart-required" })
     );
 
     assert_eq!(
@@ -230,6 +234,41 @@ async fn a_set_writes_the_file_its_records_and_a_backup() {
     assert_eq!(events, vec!["settings.changed"], "one row, no others");
 
     assert_eq!(fixture.backups().len(), 1, "one save, one backup");
+}
+
+#[tokio::test]
+async fn a_container_write_echoes_no_secret() {
+    let fixture = TestMcp::start().await;
+    let client = fixture.client().await;
+
+    let result = client
+        .call(
+            TOOL_SETTINGS_SET,
+            json!({
+                "path": "admin.notifications.targets",
+                "value": [{ "id": "tg-ops", "type": "telegram", "enabled": true,
+                            "botToken": "tg-bot-token-value", "chatId": "-100200" }]
+            }),
+        )
+        .await;
+    assert_eq!(result.is_error, Some(false), "{}", text(&result));
+    let payload = payload(&result);
+    assert_eq!(payload["value"][0]["botToken"], "***", "{payload}");
+    assert_eq!(payload["value"][0]["chatId"], "-100200", "{payload}");
+    assert!(!payload.to_string().contains("tg-bot-token-value"));
+
+    let rows = fixture.outbox().await;
+    assert_eq!(rows.len(), 1, "one settings-change message");
+    assert_eq!(
+        rows[0].payload["changes"][0]["value"], payload["value"],
+        "the row carries the answer's redacted value"
+    );
+    assert!(!rows[0].payload.to_string().contains("tg-bot-token-value"));
+    assert_eq!(
+        fixture.settings_file()["admin"]["notifications"]["targets"][0]["botToken"],
+        serde_yaml::Value::String("tg-bot-token-value".to_owned()),
+        "the file keeps the value"
+    );
 }
 
 #[tokio::test]
@@ -631,6 +670,99 @@ async fn a_full_default_page_is_marked_truncated() {
 }
 
 #[tokio::test]
+async fn a_truncated_page_names_the_next_call() {
+    let fixture = TestMcp::start().await;
+    let mut seeded: Vec<_> = (0..=500)
+        .map(|index| event(1, 1, 1_699_000_000 + index))
+        .collect();
+    // Two additional events sharing the exact same `created_at` verify `since` + `after`
+    // advances without repeating or skipping ties.
+    seeded.push(event(2, 2, 1_699_500_000));
+    seeded.push(event(3, 2, 1_699_500_000));
+    seeded.push(event(4, 2, 1_699_500_000));
+    seeded.extend((0..1_000).map(|index| event(5, 11, 1_699_600_000 + index)));
+    fixture.seed(&seeded).await;
+    let client = fixture.client().await;
+
+    // 1. Default 500-row enumeration walks all 501 kind-1 rows in two calls, ending at `truncated: false`.
+    let mut collected = Vec::new();
+    let mut args = json!({ "kinds": [1] });
+    loop {
+        let result = client.call(TOOL_LIST_EVENTS, args).await;
+        assert_eq!(result.is_error, Some(false), "{}", text(&result));
+        let page = payload(&result);
+        collected.extend(ids(page["events"].as_array().unwrap()));
+        if page["truncated"] == json!(false) {
+            assert!(page.get("next").is_none(), "final page omits next: {page}");
+            break;
+        }
+        assert!(
+            page["next"].is_object(),
+            "truncated page carries next arguments: {page}"
+        );
+        args = page["next"].clone();
+    }
+    let unique: BTreeSet<_> = collected.iter().cloned().collect();
+    assert_eq!(collected.len(), 501, "no duplicates across pages");
+    assert_eq!(unique.len(), 501, "all 501 rows seen");
+
+    // 2. Tied `created_at` timestamps with `limit: 2` never repeat or drop a tie.
+    let mut tied_ids = Vec::new();
+    let mut tied_args = json!({ "kinds": [2], "limit": 2 });
+    loop {
+        let result = client.call(TOOL_LIST_EVENTS, tied_args).await;
+        assert_eq!(result.is_error, Some(false), "{}", text(&result));
+        let page = payload(&result);
+        tied_ids.extend(ids(page["events"].as_array().unwrap()));
+        if page["truncated"] == json!(false) {
+            break;
+        }
+        tied_args = page["next"].clone();
+    }
+    let tied_unique: BTreeSet<_> = tied_ids.iter().cloned().collect();
+    assert_eq!(tied_ids.len(), 3, "no duplicates across tied timestamps");
+    assert_eq!(tied_unique.len(), 3, "all 3 tied rows returned");
+
+    // 3. A 1,000-row store enumerates across three default calls: after Page 2 skips the
+    // `after` anchor inside a capped 500-row store read, the 499 surviving rows stay truncated.
+    let mut page_sizes = Vec::new();
+    let mut long_ids = Vec::new();
+    let mut long_args = json!({ "kinds": [11] });
+    loop {
+        let result = client.call(TOOL_LIST_EVENTS, long_args).await;
+        assert_eq!(result.is_error, Some(false), "{}", text(&result));
+        let page = payload(&result);
+        let events = page["events"].as_array().unwrap();
+        page_sizes.push(events.len());
+        long_ids.extend(ids(events));
+        if page["truncated"] == json!(false) {
+            assert!(page.get("next").is_none(), "final page omits next: {page}");
+            break;
+        }
+        assert!(
+            page["next"].is_object(),
+            "truncated page carries next arguments: {page}"
+        );
+        long_args = page["next"].clone();
+    }
+    let long_unique: BTreeSet<_> = long_ids.iter().cloned().collect();
+    assert_eq!(page_sizes, vec![500, 499, 1]);
+    assert_eq!(long_ids.len(), 1_000, "no duplicates across 3 pages");
+    assert_eq!(long_unique.len(), 1_000, "all 1,000 rows seen");
+
+    // 4. `after` without `since` or malformed `after` is refused before hitting the store.
+    let missing_since = client
+        .call(TOOL_LIST_EVENTS, json!({ "after": "aa".repeat(32) }))
+        .await;
+    assert_eq!(missing_since.is_error, Some(true));
+    assert!(
+        text(&missing_since).contains("after:"),
+        "{}",
+        text(&missing_since)
+    );
+}
+
+#[tokio::test]
 async fn a_success_carries_one_copy_of_the_payload() {
     let fixture = TestMcp::start().await;
     fixture
@@ -658,6 +790,46 @@ async fn a_success_carries_one_copy_of_the_payload() {
             answer.structured_content.is_some(),
             "{tool} answers with structured content"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_pre_structured_client_receives_the_payload_as_text() {
+    let fixture = TestMcp::start().await;
+    fixture
+        .seed(&[event(15, 1, 1_699_999_954), event(16, 1, 1_699_999_955)])
+        .await;
+
+    for version in [ProtocolVersion::V_2024_11_05, ProtocolVersion::V_2025_03_26] {
+        let client = fixture.client_with_protocol(version.clone()).await;
+
+        for (tool, arguments) in [
+            (TOOL_SETTINGS_GET, json!({})),
+            (TOOL_LIST_EVENTS, json!({})),
+            (TOOL_GET_EVENT, json!({ "id": "abcd" })),
+            (
+                TOOL_SETTINGS_SET,
+                json!({ "path": "wot.enabled", "value": false }),
+            ),
+        ] {
+            let answer = client.call(tool, arguments).await;
+            assert_eq!(answer.is_error, Some(false), "{version} {tool}");
+            assert_eq!(
+                answer.content.len(),
+                1,
+                "{version} {tool} sends one text block alongside structured content: {:?}",
+                answer.content
+            );
+            let raw = text(&answer);
+            let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|error| {
+                panic!("{version} {tool} text is not JSON ({error}): {raw}")
+            });
+            assert_eq!(
+                Some(parsed),
+                answer.structured_content,
+                "{version} {tool} text block matches structuredContent"
+            );
+        }
     }
 }
 

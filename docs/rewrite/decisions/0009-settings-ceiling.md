@@ -153,9 +153,10 @@ Each of these was measured on this branch after the change:
   accepted cost of a ceiling that refuses rather than defaults; the second is additionally the cost of
   giving the cap its own ceiling.
 - At start-up stderr carries one `{path}: {message}` line per issue
-  (`crates/nostreamd/src/settings_gate.rs:32`) and then
+  (`crates/nostreamd/src/settings_gate.rs:38`) and then
   `nostreamd: continuing on the shipped defaults (N issue(s) in the user settings)`
-  (`crates/nostreamd/src/settings_gate.rs:41`).
+  (`crates/nostreamd/src/settings_gate.rs:64`) — unless the document selected a store the
+  substitution would override, which refuses to start (ADR 0022).
 - `nostreamd --check` exits 2, prints no `settings valid` line, and ends stderr with
   `settings invalid: N issues` (`crates/nostreamd/src/main.rs:43`).
 - `nostream-cli config validate` exits 2 with the issue lines then the same verdict
@@ -211,10 +212,14 @@ ceiling only.
   (`crates/nostream-config/src/validate.rs:27`) rather than shared, because the alternative is a
   relay default with a second home or a dependency edge this job deletes. No test asserts 8 388 608
   as a default, so nothing catches the two drifting; the constant's doc says where it comes from.
+  Decided in ADR 0024: the constant is now the one shared definition in `nostream-config`, which
+  the relay's default reads (`docs/rewrite/decisions/0024-frame-queue-bytes.md`).
 - **The TypeScript application.** `src/` knows neither key, so no parity case can encode either
   ceiling and this record is their only specification.
 - **The whole-document substitution.** That `load` discards the file for one issue is `load`'s rule
-  and predates this job; this record states the cost rather than changing it.
+  and predates this job; this record states the cost rather than changing it. ADR 0022 narrows it
+  for one field: a rejected document that selected an event store the substitution would override
+  is refused at the daemon's gate rather than served on the defaults.
 - **A per-key fallback, or a report that is not an issue.** Both were deleted here and neither
   returns under another name.
 

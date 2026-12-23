@@ -10,6 +10,7 @@ use std::fs;
 
 use nostream_config::load::merge;
 use nostream_config::path::get_by_path;
+use nostream_config::settings::{Nip05Proxy, Settings};
 use serde_yaml::Value;
 
 fn defaults() -> Value {
@@ -52,6 +53,7 @@ fn nip43_defaults_are_the_capture_mint_defaults() {
         "nip43.inviteRequestWhitelist",
         Value::Sequence(vec![]),
     );
+    assert_value(&defaults, "nip43.publishMembershipList", boolean(false));
 }
 
 #[test]
@@ -180,5 +182,22 @@ fn a_nip56_user_block_overrides_the_defaults() {
         &merged,
         "nip56.trustedModerators[0]",
         Value::String("a".repeat(64)),
+    );
+}
+
+#[test]
+fn nip05_proxy_defaults_to_disabled() {
+    let defaults = defaults();
+    assert_value(
+        &defaults,
+        "nip05.proxy",
+        Value::String("disabled".to_owned()),
+    );
+
+    let settings: Settings =
+        serde_yaml::from_value(defaults).expect("the defaults fit the typed schema");
+    assert_eq!(
+        settings.nip05.and_then(|nip05| nip05.proxy),
+        Some(Nip05Proxy::Disabled)
     );
 }

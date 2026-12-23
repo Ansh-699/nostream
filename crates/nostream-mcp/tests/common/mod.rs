@@ -261,6 +261,8 @@ impl TestMcp {
                 stores,
                 http,
                 fetch,
+                limiter: None,
+                login_verifier: None,
                 clock: clock.clone(),
                 grafana: GrafanaSettings::default(),
                 metrics_interval: std::time::Duration::from_millis(1_000),
@@ -302,7 +304,27 @@ impl TestMcp {
             .await
     }
 
+    /// Connects a client declaring a specific MCP protocol version during `initialize`.
+    pub async fn client_with_protocol(&self, protocol_version: ProtocolVersion) -> Mcp {
+        self.client_with(
+            env!("CARGO_PKG_VERSION"),
+            self.credential.clone(),
+            protocol_version,
+        )
+        .await
+    }
+
     async fn client_with_version_and(&self, version: &str, credential: Credential) -> Mcp {
+        self.client_with(version, credential, ProtocolVersion::V_2025_06_18)
+            .await
+    }
+
+    async fn client_with(
+        &self,
+        version: &str,
+        credential: Credential,
+        protocol_version: ProtocolVersion,
+    ) -> Mcp {
         let server = AdminMcp::new(
             Arc::clone(&self.state),
             credential,
@@ -313,13 +335,11 @@ impl TestMcp {
             let service = server.serve(server_io).await.unwrap();
             service.waiting().await.unwrap();
         });
-        // Pinned to a version with the `initialize` handshake, so the dialogue is the session
-        // model the console's credential belongs to.
         let config = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("nostream-mcp-tests", "0.1.0"),
         )
-        .with_protocol_version(ProtocolVersion::V_2025_06_18);
+        .with_protocol_version(protocol_version);
         let client = config.serve(client_io).await.unwrap();
         Mcp {
             client,
@@ -617,6 +637,14 @@ impl EventRepository for VanishingRepository {
         EventRepository::find_stored(&*self.inner, id)
     }
 
+    fn find_stored_replaceable<'a>(
+        &'a self,
+        pubkey: &'a Pubkey,
+        kind: Kind,
+    ) -> StorageFuture<'a, Option<nostream_storage::repositories::ReconciliationItem>> {
+        self.inner.find_stored_replaceable(pubkey, kind)
+    }
+
     fn delete_by_pubkey_and_ids<'a>(
         &'a self,
         pubkey: &'a Pubkey,
@@ -754,6 +782,14 @@ impl EventRepository for ZeroCountDeleter {
         EventRepository::find_stored(&*self.inner, id)
     }
 
+    fn find_stored_replaceable<'a>(
+        &'a self,
+        pubkey: &'a Pubkey,
+        kind: Kind,
+    ) -> StorageFuture<'a, Option<nostream_storage::repositories::ReconciliationItem>> {
+        self.inner.find_stored_replaceable(pubkey, kind)
+    }
+
     /// The real soft delete, and a count that says nothing happened.
     fn delete_by_pubkey_and_ids<'a>(
         &'a self,
@@ -886,5 +922,13 @@ impl nostream_storage::repositories::UserRepository for NoBalanceRead {
 
     fn revoke_admission<'a>(&'a self, pubkey: &'a Pubkey) -> StorageFuture<'a, u64> {
         nostream_storage::repositories::UserRepository::revoke_admission(&*self.inner, pubkey)
+    }
+
+    fn find_admitted_pubkeys<'a>(&'a self, limit: u64) -> StorageFuture<'a, Vec<Pubkey>> {
+        nostream_storage::repositories::UserRepository::find_admitted_pubkeys(&*self.inner, limit)
+    }
+
+    fn users_revision<'a>(&'a self) -> StorageFuture<'a, u64> {
+        nostream_storage::repositories::UserRepository::users_revision(&*self.inner)
     }
 }

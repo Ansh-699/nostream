@@ -502,6 +502,605 @@ async fn find_stored_answers_a_hidden_and_a_deleted_row() {
     );
 }
 
+async fn with_scratch_database<F>(check: fn(PostgresBackend) -> F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let database = format!("nostream_parity_{}_{}_{}", std::process::id(), stamp, seq);
+
+    let admin_url = admin_url();
+    let admin = PgPool::connect(&admin_url)
+        .await
+        .expect("the administrative database is reachable");
+    admin
+        .execute(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+        .await
+        .expect("the scratch database is created");
+
+    let db_url = with_database(&admin_url, &database);
+    let outcome = tokio::spawn(async move {
+        let fixture = fixture();
+        let backend = PostgresBackend::connect(&db_url)
+            .await
+            .expect("the scratch database is reachable")
+            .with_settings(Arc::new(settings_from_fixture(&fixture)));
+        backend.migrate().await.expect("the schema migrates");
+
+        check(backend.clone()).await;
+        backend.master().close().await;
+    })
+    .await;
+
+    let drop_result = admin
+        .execute(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {database} WITH (FORCE)"
+        )))
+        .await;
+    admin.close().await;
+
+    if let Err(join_error) = outcome {
+        if let Err(drop_error) = drop_result {
+            eprintln!("failed to drop scratch database {database}: {drop_error}");
+        }
+        if join_error.is_panic() {
+            std::panic::resume_unwind(join_error.into_panic());
+        }
+        panic!("parity task failed: {join_error}");
+    }
+    drop_result.expect("the scratch database drops");
+}
+
+#[tokio::test]
+#[ignore = "needs PARITY_ADMIN_URL; scripts/storage-parity.sh sets it"]
+async fn a_geohash_prefix_with_an_underscore_selects_only_the_literal_prefix() {
+    with_scratch_database(|backend| async move {
+        let mut corpus = common::assert_geohash_prefix_matches_literally(&backend).await;
+
+        // Positive and one-vs-two backslash prefix matching on the trigger's own rows: since
+        // 20261207120000 the trigger stores the decoded form, so no hand-written fix-up is
+        // needed. Two distinct one-backslash rows ensure `count_by_filters` also changes
+        // cardinality if escaping is removed.
+        let one_backslash_a = common::signed_geohash_event(88, 1_700_000_008, r"a\bc");
+        let one_backslash_b = common::signed_geohash_event(89, 1_700_000_009, r"a\bd");
+        let two_backslashes = common::signed_geohash_event(90, 1_700_000_010, r"a\\bc");
+        EventRepository::create_many(
+            &backend,
+            &[
+                one_backslash_a.clone(),
+                one_backslash_b.clone(),
+                two_backslashes.clone(),
+            ],
+        )
+        .await
+        .expect("backslash events insert");
+        let stored: String = sqlx::query_scalar(
+            "SELECT tag_value FROM event_tags WHERE event_id = $1 AND tag_name = 'g'",
+        )
+        .bind(one_backslash_a.event.id.as_bytes().as_slice())
+        .fetch_one(backend.master())
+        .await
+        .expect("the trigger stored a tag row");
+        assert_eq!(stored, r"a\bc", "the trigger stores the decoded tag value");
+        corpus.push(one_backslash_a.clone());
+        corpus.push(one_backslash_b.clone());
+        corpus.push(two_backslashes.clone());
+
+        common::assert_geohash_criteria_match(
+            &backend,
+            &corpus,
+            &[r"a\b*"],
+            &[&one_backslash_a, &one_backslash_b],
+        )
+        .await;
+        common::assert_geohash_criteria_match(&backend, &corpus, &[r"a\\b*"], &[&two_backslashes])
+            .await;
+        common::assert_geohash_criteria_match(
+            &backend,
+            &corpus,
+            &[r"a\*"],
+            &[&one_backslash_a, &one_backslash_b, &two_backslashes],
+        )
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PARITY_ADMIN_URL; scripts/storage-parity.sh sets it"]
+async fn a_search_page_is_in_rank_order_then_event_id_order() {
+    with_scratch_database(|backend| async move {
+        let note = |secret, content| common::event_with_content(secret, 1, 1_700_000_000, content);
+        let first = note(1, "a relay for nostr");
+        let second = note(2, "nostr relay");
+        let repeated = note(3, "nostr nostr nostr");
+
+        // The highest ts_rank has the largest id. Insert the tied rows in reverse id order.
+        let expected = [repeated.event.id, first.event.id, second.event.id];
+        assert!(first.event.id < second.event.id && second.event.id < repeated.event.id);
+        EventRepository::create_many(&backend, &[second, note(4, "bitcoin"), repeated, first])
+            .await
+            .expect("the events store");
+
+        let page = page_of_pg(&backend, &[common::search("nostr")]).await;
+        assert_eq!(common::ids_of(&page), expected);
+    })
+    .await;
+}
+
+/// The users revision advances on every users write and holds on every read, so the
+/// membership-list publisher can trust an unchanged counter across both backends.
+#[tokio::test]
+#[ignore = "needs PARITY_ADMIN_URL; scripts/storage-parity.sh sets it"]
+async fn the_users_revision_advances_on_writes_and_holds_on_reads() {
+    use chrono::{TimeZone, Utc};
+    use nostream_core::Pubkey;
+    use nostream_storage::repositories::{FieldUpdate, UserPatch, UserRepository};
+
+    let admin_url = admin_url();
+    let database = "nostream_parity_users_revision";
+    let admin = PgPool::connect(&admin_url)
+        .await
+        .expect("the administrative database is reachable");
+    admin
+        .execute(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {database} WITH (FORCE)"
+        )))
+        .await
+        .expect("the scratch database drops");
+    admin
+        .execute(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+        .await
+        .expect("the scratch database is created");
+    drop(admin);
+
+    let fixture = fixture();
+    let backend = PostgresBackend::connect(&with_database(&admin_url, database))
+        .await
+        .expect("the scratch database is reachable")
+        .with_settings(Arc::new(settings_from_fixture(&fixture)));
+    backend.migrate().await.expect("the schema migrates");
+
+    let pubkey = Pubkey::from_byte_array([71; 32]);
+    let missing = Pubkey::from_byte_array([72; 32]);
+    let admitted_at = Utc
+        .with_ymd_and_hms(2026, 12, 17, 12, 0, 0)
+        .single()
+        .expect("a fixture instant");
+
+    let start = backend
+        .users_revision()
+        .await
+        .expect("the revision is readable before any write");
+    backend
+        .find_admitted_pubkeys(10)
+        .await
+        .expect("the admitted-set scan succeeds");
+    backend
+        .find_by_pubkey(&pubkey)
+        .await
+        .expect("the absent user read succeeds");
+    assert_eq!(
+        backend
+            .users_revision()
+            .await
+            .expect("the revision is readable after the reads"),
+        start,
+        "reads leave the revision alone"
+    );
+
+    backend
+        .admit_user(&pubkey, admitted_at)
+        .await
+        .expect("the admission");
+    let admitted = backend
+        .users_revision()
+        .await
+        .expect("the revision is readable after the admission");
+    assert!(admitted > start, "an admission advances the revision");
+
+    // The sequence advances before the writer commits. That value cannot yet label
+    // the old admitted set read by another connection.
+    let mut writer = backend.master().begin().await.expect("a separate writer");
+    sqlx::query("UPDATE users SET is_vanished = true WHERE pubkey = $1")
+        .bind(pubkey.as_bytes().as_slice())
+        .execute(&mut *writer)
+        .await
+        .expect("the pending vanish");
+    let pending = tokio::time::timeout(std::time::Duration::from_secs(5), backend.users_revision())
+        .await
+        .expect("the revision read never waits for a user write");
+    assert!(pending.is_err());
+    assert_eq!(
+        backend
+            .find_admitted_pubkeys(10)
+            .await
+            .expect("the committed rows"),
+        vec![pubkey]
+    );
+    writer.commit().await.expect("the vanish commits");
+    assert!(
+        backend
+            .users_revision()
+            .await
+            .expect("the committed revision")
+            > admitted
+    );
+    assert!(
+        backend
+            .find_admitted_pubkeys(10)
+            .await
+            .expect("the new set")
+            .is_empty()
+    );
+    backend
+        .set_vanished(&pubkey, false)
+        .await
+        .expect("the unvanish");
+    let admitted = backend
+        .users_revision()
+        .await
+        .expect("the restored revision");
+
+    backend
+        .find_admitted_pubkeys(10)
+        .await
+        .expect("the admitted-set scan succeeds after the admission");
+    backend
+        .find_by_pubkey(&pubkey)
+        .await
+        .expect("the admitted user read succeeds");
+    assert_eq!(
+        backend
+            .users_revision()
+            .await
+            .expect("the revision is readable after the post-admission reads"),
+        admitted,
+        "reads after the admission hold the revision"
+    );
+
+    backend
+        .set_vanished(&pubkey, true)
+        .await
+        .expect("the vanish write succeeds");
+    let vanished = backend
+        .users_revision()
+        .await
+        .expect("the revision is readable after the vanish write");
+    assert!(vanished > admitted, "a vanish write advances the revision");
+    assert_eq!(
+        backend
+            .set_vanished(&pubkey, true)
+            .await
+            .expect("the repeated vanish"),
+        1
+    );
+    assert_eq!(
+        backend.users_revision().await.expect("the revision"),
+        vanished,
+        "a repeated vanish leaves the revision alone"
+    );
+
+    backend
+        .revoke_admission(&pubkey)
+        .await
+        .expect("the revoke succeeds");
+    let revoked = backend
+        .users_revision()
+        .await
+        .expect("the revision is readable after the revoke");
+    assert!(revoked > vanished, "a revoke advances the revision");
+
+    assert_eq!(
+        backend
+            .revoke_admission(&missing)
+            .await
+            .expect("the absent revoke succeeds"),
+        0,
+        "an absent revoke writes no row"
+    );
+    assert_eq!(
+        backend
+            .users_revision()
+            .await
+            .expect("the revision is readable after the absent revoke"),
+        revoked,
+        "an absent revoke advances nothing"
+    );
+
+    UserRepository::upsert(
+        &backend,
+        &UserPatch {
+            pubkey,
+            is_admitted: FieldUpdate::Set(true),
+            is_vanished: FieldUpdate::Absent,
+            tos_accepted_at: FieldUpdate::Absent,
+        },
+    )
+    .await
+    .expect("the upsert succeeds");
+    assert!(
+        backend
+            .users_revision()
+            .await
+            .expect("the revision is readable after the upsert")
+            > revoked,
+        "an upsert advances the revision"
+    );
+
+    backend.master().close().await;
+}
+
+/// The invoice repository round-trips the peering columns through `upsert` and `rows::invoice`,
+/// not only through the schema's own SQL: a peering invoice keeps its populated terms and an
+/// admission invoice keeps absent ones, and confirming a peering invoice credits no balance.
+///
+/// `migrations.rs` proves the `confirm_invoice` body and the raw column types; this case is the
+/// arm the application actually calls (`InvoiceRepository`), so a regression in
+/// `INVOICE_COLUMNS`, the upsert bind list or the decoder fails here too.
+#[tokio::test]
+#[ignore = "needs PARITY_ADMIN_URL; scripts/storage-parity.sh sets it"]
+async fn invoices_round_trip_purpose_and_terms_through_the_repository() {
+    use chrono::{TimeZone, Utc};
+    use nostream_core::Pubkey;
+    use nostream_storage::repositories::{
+        Invoice, InvoicePurpose, InvoiceRepository, InvoiceStatus, InvoiceUnit, UserRepository,
+    };
+
+    let admin_url = admin_url();
+    let database = "nostream_parity_invoice_terms";
+    let admin = PgPool::connect(&admin_url)
+        .await
+        .expect("the administrative database is reachable");
+    admin
+        .execute(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {database} WITH (FORCE)"
+        )))
+        .await
+        .expect("the scratch database drops");
+    admin
+        .execute(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+        .await
+        .expect("the scratch database is created");
+    drop(admin);
+
+    let fixture = fixture();
+    let backend = PostgresBackend::connect(&with_database(&admin_url, database))
+        .await
+        .expect("the scratch database is reachable")
+        .with_settings(Arc::new(settings_from_fixture(&fixture)));
+    backend.migrate().await.expect("the schema migrates");
+
+    let now = Utc
+        .with_ymd_and_hms(2026, 12, 13, 12, 0, 0)
+        .single()
+        .expect("a fixture instant");
+    let admission_pubkey = Pubkey::from_byte_array([21; 32]);
+    let peering_pubkey = Pubkey::from_byte_array([22; 32]);
+
+    // An admission invoice is the pre-peering shape: no terms, and the purpose column's default.
+    let admission = Invoice {
+        id: "invoice-admission-terms".to_owned(),
+        pubkey: admission_pubkey,
+        bolt11: "lnbc-admission".to_owned(),
+        amount_requested: 1_000,
+        amount_paid: None,
+        unit: InvoiceUnit::Msats,
+        status: InvoiceStatus::Pending,
+        purpose: InvoicePurpose::Admission,
+        term_amount_msats: None,
+        term_period_seconds: None,
+        description: "admission".to_owned(),
+        confirmed_at: None,
+        expires_at: None,
+        updated_at: now,
+        created_at: now,
+        verify_url: Some("https://relay.example/verify".to_owned()),
+    };
+    assert_eq!(
+        InvoiceRepository::upsert(&backend, &admission)
+            .await
+            .unwrap(),
+        1
+    );
+    let stored = backend
+        .find_by_id("invoice-admission-terms")
+        .await
+        .unwrap()
+        .expect("the admission invoice reads back");
+    assert_eq!(stored.purpose, InvoicePurpose::Admission);
+    assert_eq!(stored.term_amount_msats, None, "a NULL term amount");
+    assert_eq!(stored.term_period_seconds, None, "a NULL term period");
+    assert_eq!(stored.verify_url, admission.verify_url);
+
+    // A peering invoice carries populated terms through the same write and read paths.
+    backend.admit_user(&peering_pubkey, now).await.unwrap();
+    let peering = Invoice {
+        id: "invoice-peering-terms".to_owned(),
+        pubkey: peering_pubkey,
+        bolt11: "lnbc-peering".to_owned(),
+        amount_requested: 21_000,
+        amount_paid: None,
+        unit: InvoiceUnit::Msats,
+        status: InvoiceStatus::Pending,
+        purpose: InvoicePurpose::Peering,
+        term_amount_msats: Some(21_000),
+        term_period_seconds: Some(2_592_000),
+        description: "peering".to_owned(),
+        confirmed_at: None,
+        expires_at: None,
+        updated_at: now,
+        created_at: now,
+        verify_url: None,
+    };
+    assert_eq!(
+        InvoiceRepository::upsert(&backend, &peering).await.unwrap(),
+        1
+    );
+    let stored = backend
+        .find_by_id("invoice-peering-terms")
+        .await
+        .unwrap()
+        .expect("the peering invoice reads back");
+    assert_eq!(stored.purpose, InvoicePurpose::Peering);
+    assert_eq!(stored.term_amount_msats, Some(21_000));
+    assert_eq!(stored.term_period_seconds, Some(2_592_000));
+
+    // The confirm path is the repository's too, and a peering invoice must not credit its payee.
+    backend
+        .confirm_invoice("invoice-peering-terms", 21_000, now)
+        .await
+        .unwrap();
+    let confirmed = backend
+        .find_by_id("invoice-peering-terms")
+        .await
+        .unwrap()
+        .expect("the confirmed peering invoice reads back");
+    assert_eq!(confirmed.purpose, InvoicePurpose::Peering);
+    assert_eq!(confirmed.term_amount_msats, Some(21_000));
+    assert_eq!(confirmed.term_period_seconds, Some(2_592_000));
+    assert_eq!(confirmed.amount_paid, Some(21_000));
+    assert_eq!(
+        backend
+            .get_balance_by_pubkey(&peering_pubkey)
+            .await
+            .unwrap(),
+        0,
+        "a peering invoice must not credit a user balance"
+    );
+
+    // The pending read selects the new columns too, and both rows still carry their purpose.
+    // Both rows share `created_at`, so the tiebreak between them is the database's, not this
+    // test's: look each one up rather than asserting an order.
+    let pending = backend.find_pending_invoices(0, 10).await.unwrap();
+    let pending_admission = pending
+        .iter()
+        .find(|invoice| invoice.id == "invoice-admission-terms")
+        .expect("the admission invoice is pending");
+    assert_eq!(pending_admission.purpose, InvoicePurpose::Admission);
+    assert_eq!(pending_admission.term_amount_msats, None);
+    assert_eq!(pending_admission.term_period_seconds, None);
+    let pending_peering = pending
+        .iter()
+        .find(|invoice| invoice.id == "invoice-peering-terms")
+        .expect("the peering invoice is pending");
+    assert_eq!(pending_peering.purpose, InvoicePurpose::Peering);
+    assert_eq!(pending_peering.term_amount_msats, Some(21_000));
+    assert_eq!(pending_peering.term_period_seconds, Some(2_592_000));
+
+    backend.master().close().await;
+}
+
+/// The peering payment repository: the shared ledger contract, then the Postgres-only
+/// composite-key uniqueness and transactional row lock.
+#[tokio::test]
+#[ignore = "needs PARITY_ADMIN_URL; scripts/storage-parity.sh sets it"]
+async fn peering_payments_round_trip_state_transitions_and_cursor_paging() {
+    use nostream_core::Pubkey;
+    use nostream_storage::repositories::{PeeringPaymentRepository, PeeringPaymentStatus};
+
+    let admin_url = admin_url();
+    let database = "nostream_parity_peering_payments";
+    let admin = PgPool::connect(&admin_url)
+        .await
+        .expect("the administrative database is reachable");
+    admin
+        .execute(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {database} WITH (FORCE)"
+        )))
+        .await
+        .expect("the scratch database drops");
+    admin
+        .execute(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+        .await
+        .expect("the scratch database is created");
+    drop(admin);
+
+    let fixture = fixture();
+    let backend = PostgresBackend::connect(&with_database(&admin_url, database))
+        .await
+        .expect("the scratch database is reachable")
+        .with_settings(Arc::new(settings_from_fixture(&fixture)));
+    backend.migrate().await.expect("the schema migrates");
+
+    common::assert_peering_payment_ledger(&backend).await;
+
+    // The primary key is (peer_pubkey, direction): the same peer may have a separate buy
+    // row, but a second sell row is refused.
+    let unique_peer = Pubkey::from_byte_array([90; 32]);
+    backend.ensure_row(&unique_peer).await.unwrap();
+    sqlx::query(
+        "INSERT INTO peering_payments (peer_pubkey, direction, status) \
+         VALUES ($1, 'buy', 'active')",
+    )
+    .bind(unique_peer.as_bytes().as_slice())
+    .execute(backend.master())
+    .await
+    .expect("a separate buy row inserts");
+    let duplicate = sqlx::query(
+        "INSERT INTO peering_payments (peer_pubkey, direction, status) \
+         VALUES ($1, 'sell', 'unpaid')",
+    )
+    .bind(unique_peer.as_bytes().as_slice())
+    .execute(backend.master())
+    .await;
+    assert!(
+        duplicate.is_err(),
+        "the (peer_pubkey, direction) key is unique"
+    );
+
+    // lock_by_peer runs FOR UPDATE inside a serializable transaction: a competing write
+    // from another connection waits until that transaction commits.
+    let lock_peer = Pubkey::from_byte_array([91; 32]);
+    backend.ensure_row(&lock_peer).await.unwrap();
+    let transaction = backend.begin().await.expect("a serializable transaction");
+    let locked = transaction
+        .lock_by_peer(&lock_peer)
+        .await
+        .unwrap()
+        .expect("the locked row reads back");
+    assert_eq!(locked.peer_pubkey, lock_peer);
+    assert_eq!(locked.status, PeeringPaymentStatus::Unpaid);
+    let competing_pool = backend.master().clone();
+    let mut competing = tokio::spawn(async move {
+        sqlx::query(
+            "UPDATE peering_payments SET last_error = 'competing write' \
+             WHERE peer_pubkey = $1 AND direction = 'sell'",
+        )
+        .bind(lock_peer.as_bytes().to_vec())
+        .execute(&competing_pool)
+        .await
+    });
+    let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut competing).await;
+    assert!(
+        early.is_err(),
+        "the competing update must wait for the row lock"
+    );
+    transaction.commit().await.expect("the transaction commits");
+    let updated = tokio::time::timeout(std::time::Duration::from_secs(5), competing)
+        .await
+        .expect("the competing update finishes after commit")
+        .expect("the update task does not panic")
+        .expect("the competing update succeeds");
+    assert_eq!(updated.rows_affected(), 1);
+    let reread = backend
+        .find_by_peer(&lock_peer)
+        .await
+        .unwrap()
+        .expect("the locked row still exists");
+    assert_eq!(reread.last_error.as_deref(), Some("competing write"));
+
+    backend.master().close().await;
+}
+
 /// One Postgres filter read, drained into its rows.
 async fn page_of_pg(
     backend: &PostgresBackend,
