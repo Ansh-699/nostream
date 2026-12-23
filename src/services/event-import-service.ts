@@ -1,5 +1,5 @@
 import fs from 'fs'
-import readline from 'readline'
+import { StringDecoder } from 'string_decoder'
 
 const streamArrayModule = require('stream-json/streamers/stream-array.js') as {
   default: { withParserAsStream: () => NodeJS.ReadWriteStream }
@@ -94,8 +94,93 @@ export interface EventImportLineError {
   reason: string
 }
 
+/**
+ * The most characters one line of a JSONL file may have. A deletion request naming MAX_IMPORTED_DELETION_TARGETS events
+ * is about 4.8 million characters, so this leaves room for it. A line is held whole before it is parsed, and a small
+ * compressed file can decode to a single line of any length, so a longer one stops the import instead of being read.
+ */
+export const MAX_IMPORTED_RECORD_LENGTH = 8_388_608
+
+const LINE_BREAK = /[\r\n]/g
+
+/**
+ * Reads the lines of a stream the way `readline` does, a line break being `\n`, `\r\n` or `\r`, but refuses a line longer
+ * than `maxLength` before it grows any further: at most `maxLength` characters and one chunk are held at a time. The
+ * limit counts the characters of a line without its line break, before the importer trims it. Each chunk is scanned
+ * once, however long the line it continues.
+ */
+async function* readBoundedLines(input: NodeJS.ReadableStream, maxLength: number): AsyncGenerator<string> {
+  const decoder = new StringDecoder('utf8')
+  // The parts of the line still being read, and their length.
+  let parts: string[] = []
+  let partsLength = 0
+  // A \r ends a line at once, and a \n that follows it, even in the next chunk, belongs to the same line break.
+  let skipLineFeed = false
+  let lineNumber = 0
+
+  const refuse = (): never => {
+    throw new Error(`invalid: line ${lineNumber + 1} is longer than ${maxLength} characters`)
+  }
+
+  function* read(text: string): Generator<string> {
+    if (text.length === 0) {
+      return
+    }
+
+    let start = 0
+    if (skipLineFeed && text[0] === '\n') {
+      start = 1
+    }
+    skipLineFeed = false
+
+    LINE_BREAK.lastIndex = start
+    for (let match = LINE_BREAK.exec(text); match; match = LINE_BREAK.exec(text)) {
+      if (partsLength + (match.index - start) > maxLength) {
+        refuse()
+      }
+
+      const line = parts.length > 0 ? parts.join('') + text.slice(start, match.index) : text.slice(start, match.index)
+      parts = []
+      partsLength = 0
+      lineNumber += 1
+      yield line
+
+      start = match.index + 1
+      if (text[match.index] === '\r') {
+        if (text[start] === '\n') {
+          start += 1
+        } else if (start === text.length) {
+          skipLineFeed = true
+        }
+      }
+      LINE_BREAK.lastIndex = start
+    }
+
+    if (start < text.length) {
+      partsLength += text.length - start
+      if (partsLength > maxLength) {
+        refuse()
+      }
+      parts.push(text.slice(start))
+    }
+  }
+
+  for await (const chunk of input) {
+    yield* read(typeof chunk === 'string' ? chunk : decoder.write(chunk))
+  }
+
+  // A character cut off at the end of the input is read as the replacement character, as `readline` reads it.
+  yield* read(decoder.end())
+
+  if (partsLength > 0) {
+    yield parts.join('')
+  }
+}
+
 export interface EventImportOptions {
   batchSize?: number
+  /** Characters allowed in one line of a JSONL file. Defaults to MAX_IMPORTED_RECORD_LENGTH. */
+  maxRecordLength?: number
   onLineError?: (lineError: EventImportLineError) => void
   onProgress?: (stats: EventImportStats) => void
 }
@@ -168,12 +253,22 @@ export const createEventBatchPersister =
 
     for (const event of events) {
       if (options.userRepository && isRequestToVanishEvent(event, options.relayUrl)) {
-        // Flush pending writes before deleting, so the vanish applies after
-        // everything accepted ahead of it in this batch.
+        // The insert trigger would refuse the banned request itself, but only after it had deleted the author's events.
+        // The check is made once, here. A ban of the request that commits after it, while this vanish is being applied,
+        // does not undo the vanish: unbanning does not bring the deleted events back either.
+        // Pending writes are flushed first, even when the request is skipped: they must not be merged with events
+        // that come after it, or two replaceable events of one author would reach a single upsert.
         await flush()
+
+        if (await eventRepository.isEventBanned(event.id)) {
+          continue
+        }
+
+        // The flag goes first, as in the vanish strategy: the database refuses an insert from a vanished author, so
+        // a live publication racing this import cannot land after the deletion.
+        await options.userRepository.setVanished(event.pubkey, true)
         await eventRepository.deleteByPubkeyExceptKinds(event.pubkey, [EventKinds.REQUEST_TO_VANISH])
         inserted += await eventRepository.create(enrichEventMetadata(event))
-        await options.userRepository.setVanished(event.pubkey, true)
         vanishedByAuthor.set(event.pubkey, Promise.resolve(true))
         continue
       }
@@ -187,8 +282,14 @@ export const createEventBatchPersister =
       }
 
       if (isDeleteEvent(event)) {
-        // flush pending batches before applying deletes
+        // As for a request to vanish: the insert trigger would refuse a banned deletion request, but only after the
+        // events it names had been deleted.
+        // flush pending batches before applying deletes, and before skipping a banned one
         await flush()
+
+        if (await eventRepository.isEventBanned(event.id)) {
+          continue
+        }
 
         const eventIdsToDelete = getDeletionTargetIds(event)
 
@@ -223,7 +324,10 @@ export class EventImportService {
     input: NodeJS.ReadableStream,
     options: EventImportOptions = {},
   ): Promise<EventImportStats> {
-    return this.importFromCandidates(this.readJsonlCandidatesFromStream(input), options)
+    return this.importFromCandidates(
+      this.readJsonlCandidatesFromStream(input, options.maxRecordLength ?? MAX_IMPORTED_RECORD_LENGTH),
+      options,
+    )
   }
 
   public async importFromJsonl(filePath: string, options: EventImportOptions = {}): Promise<EventImportStats> {
@@ -238,16 +342,14 @@ export class EventImportService {
     return this.importFromCandidates(this.readJsonArrayCandidates(filePath), options)
   }
 
-  private async *readJsonlCandidatesFromStream(input: NodeJS.ReadableStream): AsyncGenerator<EventImportCandidate> {
-    const lineReader = readline.createInterface({
-      crlfDelay: Infinity,
-      input,
-    })
-
+  private async *readJsonlCandidatesFromStream(
+    input: NodeJS.ReadableStream,
+    maxRecordLength: number,
+  ): AsyncGenerator<EventImportCandidate> {
     let lineNumber = 0
 
     try {
-      for await (const line of lineReader) {
+      for await (const line of readBoundedLines(input, maxRecordLength)) {
         lineNumber += 1
 
         const trimmedLine = line.trim()
@@ -268,7 +370,6 @@ export class EventImportService {
         }
       }
     } finally {
-      lineReader.close()
       if (isDestroyableStream(input)) {
         input.destroy()
       }

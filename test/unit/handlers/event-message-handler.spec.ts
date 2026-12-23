@@ -80,7 +80,7 @@ describe('EventMessageHandler', () => {
       canAcceptEventStub = sandbox.stub(EventMessageHandler.prototype, 'canAcceptEvent' as any)
       isEventValidStub = sandbox.stub(EventMessageHandler.prototype, 'isEventValid' as any)
       isUserAdmitted = sandbox.stub(EventMessageHandler.prototype, 'isUserAdmitted' as any)
-      eventRepository = {} as any
+      eventRepository = { isEventBanned: sandbox.stub().resolves(false) } as any
       userRepository = {
         isVanished: sandbox.stub().resolves(false),
       } as any
@@ -239,6 +239,38 @@ describe('EventMessageHandler', () => {
       expect(onMessageSpy).not.to.have.been.calledOnceWithExactly()
       expect(strategyFactoryStub).to.have.been.calledOnceWithExactly([event, webSocket])
       expect(strategyExecuteStub).not.to.have.been.called
+    })
+
+    it('rejects a banned event without creating the strategy', async () => {
+      isEventValidStub.returns(undefined)
+      canAcceptEventStub.returns(undefined)
+      eventRepository.isEventBanned.resolves(true)
+
+      await handler.handleMessage(message)
+
+      expect(onMessageSpy).to.have.been.calledOnceWithExactly([
+        MessageType.OK,
+        event.id,
+        false,
+        'blocked: this event has been banned by the relay',
+      ])
+      expect(strategyFactoryStub).not.to.have.been.called
+    })
+
+    it('does not store the event when it cannot be checked against the bans', async () => {
+      isEventValidStub.returns(undefined)
+      canAcceptEventStub.returns(undefined)
+      eventRepository.isEventBanned.rejects(new Error('database is down'))
+
+      await handler.handleMessage(message)
+
+      expect(onMessageSpy).to.have.been.calledOnceWithExactly([
+        MessageType.OK,
+        event.id,
+        false,
+        'error: unable to process event',
+      ])
+      expect(strategyFactoryStub).not.to.have.been.called
     })
 
     it('calls strategy with event', async () => {
@@ -1083,6 +1115,38 @@ describe('EventMessageHandler', () => {
     let eventLimits: EventLimits
     let settings: Settings
     let rateLimiterHitStub: SinonStub
+  describe('isBannedEvent', () => {
+    let isEventBanned: SinonStub
+
+    beforeEach(() => {
+      isEventBanned = sandbox.stub()
+      handler = new EventMessageHandler(
+        {} as any,
+        () => null,
+        { isEventBanned } as any,
+        userRepository,
+        () => ({ info: { relay_url: 'relay_url' } }) as any,
+        {} as any,
+        { hasKey: async () => false, setKey: async () => true } as any,
+        () => ({ hit: async () => ({ limited: false }) }),
+        {} as any,
+      )
+    })
+
+    it('refuses an event the relay banned', async () => {
+      isEventBanned.resolves(true)
+
+      expect(await (handler as any).isBannedEvent(event)).to.equal('blocked: this event has been banned by the relay')
+      expect(isEventBanned).to.have.been.calledOnceWithExactly(event.id)
+    })
+
+    it('lets an event that is not banned through', async () => {
+      isEventBanned.resolves(false)
+
+      expect(await (handler as any).isBannedEvent(event)).to.be.undefined
+    })
+  })
+
     let userRepository: IUserRepository
     let getClientAddressStub: Sinon.SinonStub
     let webSocket: IWebSocketAdapter
@@ -1733,6 +1797,7 @@ describe('EventMessageHandler', () => {
         hasKey: sandbox.stub().resolves(false),
         getKey: sandbox.stub().resolves(null),
         setKey: sandbox.stub().resolves(true),
+        deleteKey: sandbox.stub().resolves(1),
       }
       handler = new EventMessageHandler(
         webSocket,
@@ -1911,8 +1976,84 @@ describe('EventMessageHandler', () => {
 
         await expect((handler as any).isUserAdmitted(event)).to.eventually.be.undefined
 
-        expect(userRepositoryFindByPubkeyStub).to.have.been.calledOnceWithExactly(event.pubkey)
+        expect(userRepositoryFindByPubkeyStub).to.have.been.calledWithExactly(event.pubkey)
         expect(cacheStub.setKey).to.have.been.calledWith(`${event.pubkey}:is-admitted`, CacheAdmissionState.ADMITTED, 300)
+      })
+
+      it('turns away and uncaches a member who left while the admitted verdict was being cached', async () => {
+        userRepositoryFindByPubkeyStub
+          .onFirstCall()
+          .resolves({ isAdmitted: true, balance: 0n })
+          .onSecondCall()
+          .resolves({ isAdmitted: false, balance: 0n })
+
+        await expect((handler as any).isUserAdmitted(event)).to.eventually.equal('blocked: pubkey not admitted')
+
+        expect(cacheStub.deleteKey).to.have.been.calledOnceWithExactly(`${event.pubkey}:is-admitted`)
+      })
+
+      it('reads the admission again only once the admitted verdict is cached', async () => {
+        userRepositoryFindByPubkeyStub.resolves({ isAdmitted: true, balance: 0n })
+        let finishCaching: (value: boolean) => void = () => undefined
+        cacheStub.setKey.returns(new Promise<boolean>((resolve) => (finishCaching = resolve)))
+
+        const admission = (handler as any).isUserAdmitted(event)
+        await new Promise((resolve) => setImmediate(resolve))
+
+        expect(userRepositoryFindByPubkeyStub).to.have.been.calledOnce
+
+        finishCaching(true)
+        await expect(admission).to.eventually.be.undefined
+
+        expect(userRepositoryFindByPubkeyStub).to.have.been.calledTwice
+        expect(cacheStub.deleteKey).not.to.have.been.called
+      })
+
+      it('removes the admitted entry and asks the sender to retry when the second read fails', async () => {
+        userRepositoryFindByPubkeyStub
+          .onFirstCall()
+          .resolves({ isAdmitted: true, balance: 0n })
+          .onSecondCall()
+          .rejects(new Error('database unavailable'))
+
+        await expect((handler as any).isUserAdmitted(event)).to.eventually.equal(
+          'error: unable to check admission, please retry',
+        )
+
+        expect(cacheStub.deleteKey).to.have.been.calledOnceWithExactly(`${event.pubkey}:is-admitted`)
+      })
+
+      it('still asks the sender to retry when the entry could not be removed after a failed second read', async () => {
+        cacheStub.deleteKey.rejects(new Error('cache unavailable'))
+        userRepositoryFindByPubkeyStub
+          .onFirstCall()
+          .resolves({ isAdmitted: true, balance: 0n })
+          .onSecondCall()
+          .rejects(new Error('database unavailable'))
+
+        await expect((handler as any).isUserAdmitted(event)).to.eventually.equal(
+          'error: unable to check admission, please retry',
+        )
+      })
+
+      it('admits without a second read when the verdict could not be cached', async () => {
+        cacheStub.setKey.rejects(new Error('cache unavailable'))
+        userRepositoryFindByPubkeyStub.resolves({ isAdmitted: true, balance: 0n })
+
+        await expect((handler as any).isUserAdmitted(event)).to.eventually.be.undefined
+
+        expect(userRepositoryFindByPubkeyStub).to.have.been.calledOnce
+      })
+
+      it('still turns the member away when the entry of a member who left could not be deleted', async () => {
+        cacheStub.deleteKey.rejects(new Error('cache unavailable'))
+        userRepositoryFindByPubkeyStub
+          .onFirstCall()
+          .resolves({ isAdmitted: true, balance: 0n })
+          .onSecondCall()
+          .resolves(undefined)
+
+        await expect((handler as any).isUserAdmitted(event)).to.eventually.equal('blocked: pubkey not admitted')
       })
 
       it('fulfills with undefined and uses cache hit for admitted user without hitting DB', async () => {
@@ -2512,7 +2653,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(verifyStub).not.to.have.been.called
     })
@@ -2523,7 +2664,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(verifyStub).not.to.have.been.called
     })
@@ -2533,7 +2674,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(verifyStub).not.to.have.been.called
     })
@@ -2543,7 +2684,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ name: 'alice' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(nip05VerificationRepository.deleteByPubkey).to.have.been.calledOnceWithExactly(event.pubkey)
       expect(verifyStub).not.to.have.been.called
@@ -2555,7 +2696,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ name: 'alice' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(nip05VerificationRepository.deleteByPubkey).to.have.been.calledOnceWithExactly(event.pubkey)
       expect(verifyStub).not.to.have.been.called
@@ -2566,7 +2707,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'invalid-no-at-sign' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(verifyStub).not.to.have.been.called
       expect(nip05VerificationRepository.deleteByPubkey).not.to.have.been.called
@@ -2578,7 +2719,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@blocked.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(verifyStub).not.to.have.been.called
     })
@@ -2590,7 +2731,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(verifyStub).to.have.been.calledOnceWithExactly('alice@example.com', event.pubkey)
       expect(nip05VerificationRepository.upsert).to.have.been.calledOnce
@@ -2611,7 +2752,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(verifyStub).to.have.been.calledOnce
       expect(nip05VerificationRepository.upsert).to.have.been.calledOnce
@@ -2640,7 +2781,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       const upsertArg = nip05VerificationRepository.upsert.firstCall.args[0]
       expect(upsertArg.failureCount).to.equal(3)
@@ -2666,7 +2807,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       const upsertArg = nip05VerificationRepository.upsert.firstCall.args[0]
       expect(upsertArg.isVerified).to.be.true
@@ -2696,7 +2837,7 @@ describe('EventMessageHandler', () => {
         event.content = JSON.stringify({ nip05 })
 
         ;(handler as any).processNip05Metadata(event)
-        await new Promise((resolve) => setTimeout(resolve, 10))
+        await new Promise((resolve) => setImmediate(resolve))
 
         return nip05VerificationRepository.upsert.firstCall.args[0]
       }
@@ -2732,7 +2873,7 @@ describe('EventMessageHandler', () => {
         event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
         ;(handler as any).processNip05Metadata(event)
-        await new Promise((resolve) => setTimeout(resolve, 10))
+        await new Promise((resolve) => setImmediate(resolve))
 
         const upsertArg = nip05VerificationRepository.upsert.firstCall.args[0]
         expect(upsertArg.isVerified).to.be.false
@@ -2747,7 +2888,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(nip05VerificationRepository.upsert).not.to.have.been.called
     })
@@ -2760,7 +2901,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(verifyStub).to.have.been.calledOnce
       expect(nip05VerificationRepository.upsert).to.have.been.calledOnce
@@ -2998,7 +3139,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(verifyStub).not.to.have.been.called
     })
@@ -3009,7 +3150,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(verifyStub).not.to.have.been.called
     })
@@ -3019,7 +3160,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(verifyStub).not.to.have.been.called
     })
@@ -3029,7 +3170,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ name: 'alice' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(nip05VerificationRepository.deleteByPubkey).to.have.been.calledOnceWithExactly(event.pubkey)
       expect(verifyStub).not.to.have.been.called
@@ -3040,7 +3181,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'invalid-no-at-sign' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(verifyStub).not.to.have.been.called
       expect(nip05VerificationRepository.deleteByPubkey).not.to.have.been.called
@@ -3052,7 +3193,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@blocked.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(verifyStub).not.to.have.been.called
     })
@@ -3064,7 +3205,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(verifyStub).to.have.been.calledOnceWithExactly('alice@example.com', event.pubkey)
       expect(nip05VerificationRepository.upsert).to.have.been.calledOnce
@@ -3085,7 +3226,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(verifyStub).to.have.been.calledOnce
       expect(nip05VerificationRepository.upsert).to.have.been.calledOnce
@@ -3114,7 +3255,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       const upsertArg = nip05VerificationRepository.upsert.firstCall.args[0]
       expect(upsertArg.failureCount).to.equal(3)
@@ -3140,7 +3281,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       const upsertArg = nip05VerificationRepository.upsert.firstCall.args[0]
       expect(upsertArg.isVerified).to.be.true
@@ -3156,7 +3297,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(nip05VerificationRepository.upsert).not.to.have.been.called
     })
@@ -3169,7 +3310,7 @@ describe('EventMessageHandler', () => {
       event.content = JSON.stringify({ nip05: 'alice@example.com' })
 
       ;(handler as any).processNip05Metadata(event)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setImmediate(resolve))
 
       expect(verifyStub).to.have.been.calledOnce
       expect(nip05VerificationRepository.upsert).to.have.been.calledOnce

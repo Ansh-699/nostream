@@ -190,6 +190,8 @@ The settings below are listed in alphabetical order by name. Please keep this ta
 | limits.invite.rateLimits[].period            | Rate limit period in milliseconds for NIP-43 kind 28935 invite requests, counted per requesting pubkey. |
 | limits.invite.rateLimits[].rate              | Maximum number of invite requests a single pubkey may make during period. Each granted request writes a row to `invite_codes`, so this is the main defence against a code flood. Defaults to 5 per hour. |
 | limits.message.ipWhitelist                  | List of IPs (IPv4 or IPv6) to ignore rate limits. |
+| limits.connection.ipWhitelist               | List of IPs (IPv4 or IPv6) to ignore connection rate limits and the blacklist. |
+| limits.connection.ipBlacklist               | List of IPs (IPv4 or IPv6) that cannot connect or make HTTP requests. Managed with NIP-86 `blockip`/`unblockip`. |
 | limits.message.rateLimits[].period          | Rate limit period in milliseconds. |
 | limits.client.subscription.maxSubscriptions | Maximum number of subscriptions per connected client. Defaults to 10. Disabled when set to zero. |
 | limits.client.subscription.maxFilters       | Maximum number of filters per subscription. Defaults to 10. Disabled when set to zero. |
@@ -210,7 +212,8 @@ The settings below are listed in alphabetical order by name. Please keep this ta
 | nip05.domainBlacklist                       | List of domains blocked from NIP-05 verification. Authors with NIP-05 at these domains will be rejected. |
 | nip05.domainWhitelist                       | List of domains allowed for NIP-05 verification. If set, only authors verified at these domains can publish. |
 | nip05.maxConsecutiveFailures                | Number of consecutive verification failures before giving up on an author. Defaults to 20. |
-| nip05.mode                                  | NIP-05 verification mode: `enabled` requires verification, `passive` verifies without blocking, `disabled` does nothing. Defaults to `disabled`. Verification requests go out directly over HTTPS and ignore `HTTPS_PROXY` and Node's `NODE_USE_ENV_PROXY`, so the relay needs direct outbound HTTPS; a domain or redirect target that resolves to a loopback, private or link-local address is not contacted. |
+| nip05.mode                                  | NIP-05 verification mode: `enabled` requires verification, `passive` verifies without blocking, `disabled` does nothing. Defaults to `disabled`. Verification requests go out directly over HTTPS and ignore `HTTPS_PROXY` and Node's `NODE_USE_ENV_PROXY` unless `nip05.proxy` is `pin`, so the relay needs direct outbound HTTPS or `nip05.proxy`; a domain or redirect target that resolves to a loopback, private or link-local address is not contacted. |
+| nip05.proxy                                 | How NIP-05 verification requests reach the internet: `disabled` (default) connects directly and ignores `HTTPS_PROXY`; `pin` goes through the HTTP or HTTPS proxy in `HTTPS_PROXY` (`NO_PROXY` is not read). The relay resolves the host itself, refuses a private address, and asks the proxy for `CONNECT <address>:443` with the address it checked, then checks the certificate against the host name, a redirect target included. A proxy that refuses the `CONNECT` makes the verification fail with a reason naming the proxy and the host. With `pin` and no `HTTPS_PROXY` the connection is direct. |
 | nip05.verifyExpiration                      | Time in milliseconds before a successful NIP-05 verification expires and needs re-checking. Defaults to 604800000 (1 week). |
 | nip05.verifyUpdateFrequency                 | Minimum interval in milliseconds between re-verification attempts for a given author. Defaults to 86400000 (24 hours). |
 | nip42.authRequired                          | When true, clients must NIP-42 AUTH as the event author before publishing events. Advertised in NIP-11 as `limitation.restricted_writes` (not `auth_required`, which means AUTH before any connection action). Defaults to false. |
@@ -278,7 +281,8 @@ The settings below are listed in alphabetical order by name. Please keep this ta
 | nip05.domainBlacklist                       | List of domains blocked from NIP-05 verification. Authors with NIP-05 at these domains will be rejected. |
 | nip05.domainWhitelist                       | List of domains allowed for NIP-05 verification. If set, only authors verified at these domains can publish. |
 | nip05.maxConsecutiveFailures                | Number of consecutive verification failures before giving up on an author. Defaults to 20. |
-| nip05.mode                                  | NIP-05 verification mode: `enabled` requires verification, `passive` verifies without blocking, `disabled` does nothing. Defaults to `disabled`. Verification requests go out directly over HTTPS and ignore `HTTPS_PROXY` and Node's `NODE_USE_ENV_PROXY`, so the relay needs direct outbound HTTPS; a domain or redirect target that resolves to a loopback, private or link-local address is not contacted. |
+| nip05.mode                                  | NIP-05 verification mode: `enabled` requires verification, `passive` verifies without blocking, `disabled` does nothing. Defaults to `disabled`. Verification requests go out directly over HTTPS and ignore `HTTPS_PROXY` and Node's `NODE_USE_ENV_PROXY` unless `nip05.proxy` is `pin`, so the relay needs direct outbound HTTPS or `nip05.proxy`; a domain or redirect target that resolves to a loopback, private or link-local address is not contacted. |
+| nip05.proxy                                 | How NIP-05 verification requests reach the internet: `disabled` (default) connects directly and ignores `HTTPS_PROXY`; `pin` goes through the HTTP or HTTPS proxy in `HTTPS_PROXY` (`NO_PROXY` is not read). The relay resolves the host itself, refuses a private address, and asks the proxy for `CONNECT <address>:443` with the address it checked, then checks the certificate against the host name, a redirect target included. A proxy that refuses the `CONNECT` makes the verification fail with a reason naming the proxy and the host. With `pin` and no `HTTPS_PROXY` the connection is direct. |
 | nip05.verifyExpiration                      | Time in milliseconds before a successful NIP-05 verification expires and needs re-checking. Defaults to 604800000 (1 week). |
 | nip05.verifyUpdateFrequency                 | Minimum interval in milliseconds between re-verification attempts for a given author. Defaults to 86400000 (24 hours). |
 | paymentProcessors.lnbits.baseURL            | Base URL of your LNbits instance. |
@@ -311,9 +315,86 @@ The settings below are listed in alphabetical order by name. Please keep this ta
 | workers.count                               | Number of workers to spin up to handle incoming connections. Spin workers as many CPUs are available when set to zero. Defaults to zero. |
 | wot.enabled                                 | Enables the Web of Trust graph, rooted at `wot.seedPubkey`, built from NIP-02 contact lists. Defaults to false. |
 | wot.maxDepth                                | How many hops out from `wot.seedPubkey` the trust graph extends. Direct follows are distance 1. Defaults to 2. |
+| wot.maxEdges                                | Most follows one graph rebuild counts, each account a contact list names counted once per list. Defaults to 2000000. A rebuild that reaches this, `wot.maxFollowListReads` or `wot.maxPubkeys` stops, logs a warning naming the limit, and keeps the graph built up to that point: every account in it has its full-graph distance, and some accounts the full graph would trust are left out, so they get no proof-of-work discount (`limits.event.pow.wotThresholds`) and their NIP-56 reports no WoT weight until a rebuild with higher limits. Each worker builds its own graph. |
+| wot.maxFollowListReads                      | Most follow lists one graph rebuild reads (one for the seed, one for each trusted account it expands). Defaults to 10000. Reaching it stops the rebuild as described for `wot.maxEdges`. |
+| wot.maxPubkeys                              | Most distinct pubkeys one graph rebuild counts followers for, which bounds the memory it uses. Defaults to 500000. Reaching it stops the rebuild as described for `wot.maxEdges`. |
 | wot.minimumFollowers                        | Minimum number of already-trusted accounts that must follow a pubkey before it enters the graph at 2+ hops. Direct follows are always trusted. Defaults to 1. |
-| wot.refreshIntervalHours                    | Reserved for a future periodic full rebuild; not yet read by any code (real-time kind-3 ingestion already keeps the graph current). Defaults to 24. |
+| wot.minRebuildIntervalSeconds               | Seconds a graph rebuild triggered by a contact list (kind 3) from an account in the graph waits after the previous rebuild ended; every contact list that arrives meanwhile is applied by that one rebuild, so a follow-list change can reach the graph up to this many seconds later than with `0`, which rebuilds at once. The first build, and the rebuild after a change to `wot.enabled`, `wot.seedPubkey`, `wot.maxDepth`, `wot.minimumFollowers`, `wot.maxPubkeys`, `wot.maxFollowListReads` or `wot.maxEdges`, do not wait. Defaults to 60. |
+| wot.refreshIntervalHours                    | Reserved for a future periodic full rebuild; not yet read by any code (kind-3 ingestion already triggers rebuilds, see `wot.minRebuildIntervalSeconds`). Defaults to 24. |
 | wot.seedPubkey                              | The relay owner's pubkey in hex. Root of the trust graph. Required when `wot.enabled` is true. |
+
+## Relay management API (NIP-86)
+
+A [NIP-86](https://github.com/nostr-protocol/nips/blob/master/86.md) client can manage the pubkey and kind lists and
+the name, description and icon of the relay over HTTP. It `POST`s to the relay URL with `Content-Type: application/nostr+json+rpc` and a body of
+`{"method": "<name>", "params": [...]}`, and gets `{"result": ...}` or `{"error": "..."}` back. Any other `POST` to the
+relay URL is not served.
+
+It is on when `admin.enabled` and `admin.nip98.enabled` are true, and only a pubkey in `admin.nip98.allowedPubkeys` can
+use it. The request carries an `Authorization: Nostr` header with a NIP-98 event that:
+
+- has the `payload` tag, set to the SHA-256 of the request body (NIP-86 requires it, and a body that does not match is
+  refused);
+- signs `u` as `info.relay_url` with an `http`/`https` scheme and a trailing `/` (`wss://relay.example.com` is
+  `https://relay.example.com/`), and `method` as `POST`;
+- is used once, within `admin.nip98.maxSkewSeconds` of its `created_at`.
+
+A session cookie is not accepted on this route. The answer is `401` for a missing or invalid header, `400` for a body that
+is not a JSON request, and `413` above 64 KB. A request that is well formed but names an unsupported method or has bad
+params gets `200` with an `error`.
+
+| Method | What it does |
+|--------|--------------|
+| `supportedmethods` | Lists the methods below. |
+| `banpubkey` | Adds the pubkey to `limits.event.pubkey.blacklist` and takes it off `limits.event.pubkey.whitelist`. |
+| `unbanpubkey` | Takes the pubkey off the blacklist. It is not added to the whitelist. |
+| `allowpubkey` | Adds the pubkey to `limits.event.pubkey.whitelist` and takes it off the blacklist. |
+| `unallowpubkey` | Takes the pubkey off the whitelist. It is not added to the blacklist. |
+| `listbannedpubkeys` | `[{"pubkey": "<hex>"}, ...]` from the blacklist. |
+| `listallowedpubkeys` | `[{"pubkey": "<hex>"}, ...]` from the whitelist. |
+| `allowkind` | Adds the kind to `limits.event.kind.whitelist` and takes it off `limits.event.kind.blacklist`. |
+| `disallowkind` | Adds the kind to `limits.event.kind.blacklist` and takes it off the whitelist. |
+| `listallowedkinds` | `[<kind>, ...]` from the kind whitelist. |
+| `listdisallowedkinds` | `[<kind>, ...]` from the kind blacklist. |
+| `changerelayname` | Sets `info.name`. It is required, so an empty one is refused. 256 characters at most. |
+| `changerelaydescription` | Sets `info.description`. An empty string clears it. 4096 characters at most. |
+| `changerelayicon` | Sets `info.icon`, an `http` or `https` URL of 2048 characters at most. An empty string clears it. |
+| `banevent` | Adds the event id and its reason to the banned events and deletes the stored copy of the event. |
+| `allowevent` | Takes the event id off the banned events. A deleted event is not brought back. |
+| `listbannedevents` | `[{"id": "<hex>", "reason": "<text or null>"}, ...]`, newest first. |
+| `blockip` | Adds the IP address to `limits.connection.ipBlacklist`. |
+| `unblockip` | Takes the IP address off `limits.connection.ipBlacklist`. |
+| `listblockedips` | `[{"ip": "<address>"}, ...]` from `limits.connection.ipBlacklist`. |
+
+A pubkey is 64 hex characters. The optional reason of the ban and allow methods is accepted and not stored, and the
+lists do not return one. Changes are written to the settings file like the admin console's, take effect without a
+restart, and are recorded in the admin audit log.
+
+A kind is a whole number from 0 to 65535. The kind lists can also hold `[min, max]` ranges set in the settings file;
+the kind methods leave those as they are and the list methods do not return them, so a kind allowed with `allowkind`
+can still be refused by a range in the blacklist.
+
+An address is IPv4 or IPv6 and is stored in its normal spelling (`2001:0DB8::1` becomes `2001:db8::1`). A range such as
+`203.0.113.0/24` is not accepted. A client that connects as `::ffff:203.0.113.7` is the same client as `203.0.113.7`.
+A blocked address cannot open a WebSocket connection or make an HTTP request to the relay, and an address in
+`limits.connection.ipWhitelist` is never blocked. The address is the one the relay uses for its connection rate limits,
+so behind a reverse proxy the `network.remoteIpHeader` and `network.trustedProxies` settings decide which address is
+blocked. Blocking the address your own requests come from locks you out of this API, unless it is also whitelisted.
+
+An event id is 64 hex characters. Banned events are kept in the `banned_events` table, not in the settings file, together
+with the reason of the ban. A banned event is refused with `blocked:` when a client publishes it, and the database
+refuses it too on the paths that do not go through the relay's message handler, such as event import and sync.
+An import skips a banned request to vanish or deletion request, but a ban that commits while the import is already
+applying that request does not undo it.
+
+`listeventsneedingmoderation` is not served: the relay has no way to flag events for review.
+
+**A non-empty whitelist means only those pubkeys can publish.** The first `allowpubkey` on a relay with an empty
+whitelist therefore turns an open relay into an allowlist-only one. That is what `limits.event.pubkey.whitelist` does
+everywhere else too. A non-empty kind whitelist likewise means only those kinds are accepted.
+
+The relay lists 86 in `supported_nips` of its relay information document only while the API can be used, that is
+while `admin.enabled`, `admin.nip98.enabled` and a non-empty `admin.nip98.allowedPubkeys` are all set.
 
 ## Payment processors
 
@@ -358,6 +439,7 @@ Works with [Alby](https://getalby.com/), or another LNURL-pay provider that serv
 
 - [Create a new account](https://getalby.com/) if you don't have an LNURL
 - Set `paymentsProcessors.lnurl.invoiceURL` to your LNURL-pay address up to but excluding `/callback` (e.g. `https://getalby.com/lnurlp/your-username`, with your own username)
+- The provider's verify URL has to be on the same origin (scheme, host and port) as `invoiceURL`, or on a public address. nostream does not request a verify URL on a private, loopback or link-local address from any other origin, and it does not follow redirects from it
 
 ### Nostr Wallet Connect (NWC)
 

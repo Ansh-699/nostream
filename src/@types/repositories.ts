@@ -12,7 +12,15 @@ import {
   NotificationDeliveryStatus,
   OperatorNotificationChannelType,
 } from './operator-notifications'
-import { PeeringAttestation, PeeringBudgetUsage, PeeringInvoice, PeeringInvoiceStatus, PeeringPayment } from './peering'
+import {
+  PeeringAttestation,
+  PeeringBudgetUsage,
+  PeeringBudgetWindow,
+  PeeringInvoice,
+  PeeringInvoiceCounts,
+  PeeringInvoiceStatus,
+  PeeringPayment,
+} from './peering'
 import { Report } from './report'
 import { EventKindsRange } from './settings'
 import { SubscriptionFilter } from './subscription'
@@ -54,6 +62,11 @@ export interface EventQueryOptions {
   excludeDeleted?: boolean
 }
 
+export interface BannedEvent {
+  id: EventId
+  reason: string | null
+}
+
 export interface IEventRepository {
   create(event: Event): Promise<number>
   createMany(events: Event[]): Promise<number>
@@ -65,7 +78,15 @@ export interface IEventRepository {
   findStoredReplaceable(pubkey: Pubkey, kind: number): IQueryResult<ReconciliationItem[]>
   deleteByPubkeyAndIds(pubkey: Pubkey, ids: EventId[]): Promise<number>
   deleteByPubkeyExceptKinds(pubkey: Pubkey, excludedKinds: number[]): Promise<number>
-  hasActiveRequestToVanish(pubkey: Pubkey): Promise<boolean>
+  hasActiveRequestToVanish(pubkey: Pubkey, client?: DatabaseClient): Promise<boolean>
+  /** Bans an event id (a repeated ban only changes the reason) and deletes the stored copy, if any. */
+  banEvent(id: EventId, reason?: string): Promise<void>
+  /** Resolves with whether the id was banned. */
+  unbanEvent(id: EventId): Promise<boolean>
+  isEventBanned(id: EventId): Promise<boolean>
+  /** Whether the events table holds the id, whatever its state (soft-deleted, reported or expired included). */
+  isEventStored(id: EventId): Promise<boolean>
+  findBannedEvents(): Promise<BannedEvent[]>
   deleteExpiredAndRetained(options?: EventRetentionOptions): Promise<EventPurgeCounts>
 }
 
@@ -95,6 +116,15 @@ export interface IInvoiceRepository {
   claimPeeringSettlementAlert(id: string, threshold: number, client?: DatabaseClient): Promise<boolean>
 }
 
+/**
+ * The last row a page of peering payments ended on. Pages are ordered by
+ * `(period_end, peer_pubkey)` and the next one starts strictly after this.
+ */
+export interface PeeringPaymentCursor {
+  periodEnd: Date
+  peerPubkey: Pubkey
+}
+
 export interface IPeeringPaymentRepository {
   findByPeer(pubkey: Pubkey, client?: DatabaseClient): Promise<PeeringPayment | undefined>
   /** Inserts an unpaid row when one does not exist, so the following lock always finds it. */
@@ -105,10 +135,16 @@ export interface IPeeringPaymentRepository {
   /** Updates only the processor-check diagnostics, so a concurrent settlement is not overwritten. */
   recordCheck(pubkey: Pubkey, checkedAt: Date, error: string | null, client?: DatabaseClient): Promise<void>
   list(): Promise<PeeringPayment[]>
-  /** Active or renewal-pending relationships whose period ends by `before`. */
-  findDueForRenewal(before: Date, limit: number, offset: number): Promise<PeeringPayment[]>
-  /** Active or renewal-pending relationships whose period has ended by `now`. */
-  findPeriodEnded(now: Date, limit: number, offset: number): Promise<PeeringPayment[]>
+  /**
+   * Active or renewal-pending relationships whose period ends by `before`, ordered by
+   * `(period_end, peer_pubkey)`. Pass the last row of a page as `after` to continue.
+   */
+  findDueForRenewal(before: Date, limit: number, after?: PeeringPaymentCursor): Promise<PeeringPayment[]>
+  /**
+   * Active or renewal-pending relationships whose period has ended by `now`, ordered by
+   * `(period_end, peer_pubkey)`. Pass the last row of a page as `after` to continue.
+   */
+  findPeriodEnded(now: Date, limit: number, after?: PeeringPaymentCursor): Promise<PeeringPayment[]>
 }
 
 export interface IPeeringAttestationRepository {
@@ -118,9 +154,26 @@ export interface IPeeringAttestationRepository {
   save(attestation: PeeringAttestation, client?: DatabaseClient): Promise<PeeringAttestation>
 }
 
+/**
+ * The last row a page of stale paying invoices ended on. Pages are ordered by
+ * `(payment_activity_at, payment_hash)` with null activity first, and the next
+ * one starts strictly after this.
+ */
+export interface PeeringInvoiceCursor {
+  paymentActivityAt: Date | null
+  paymentHash: string
+}
+
 export interface IPeeringInvoiceRepository {
-  /** Inserts once per payment hash; returns the stored row and whether it was new. */
-  insertIfNew(invoice: PeeringInvoice, client?: DatabaseClient): Promise<{ inserted: boolean; invoice: PeeringInvoice }>
+  /**
+   * Inserts once per payment hash; returns the stored row and whether it was new.
+   * `peerMismatch` is set when a different peer already owns the hash, in which
+   * case the stored row is returned untouched and its seen count is not bumped.
+   */
+  insertIfNew(
+    invoice: PeeringInvoice,
+    client?: DatabaseClient,
+  ): Promise<{ inserted: boolean; invoice: PeeringInvoice; peerMismatch: boolean }>
   findByHash(paymentHash: string, client?: DatabaseClient): Promise<PeeringInvoice | undefined>
   update(
     paymentHash: string,
@@ -139,6 +192,8 @@ export interface IPeeringInvoiceRepository {
       >
     >,
     client?: DatabaseClient,
+    /** When set, only update a row currently in one of these states. */
+    onlyFrom?: PeeringInvoiceStatus[],
   ): Promise<PeeringInvoice | undefined>
   /** Atomically moves one row from an allowed state; undefined when another writer won. */
   claim(
@@ -178,6 +233,11 @@ export interface IPeeringInvoiceRepository {
     client?: DatabaseClient,
   ): Promise<PeeringInvoice | undefined>
   list(statuses?: PeeringInvoiceStatus[], limit?: number): Promise<PeeringInvoice[]>
+  /**
+   * One page of PAYING invoices idle since `staleBefore`, oldest activity first.
+   * Pass the last row of a page as `after` to continue.
+   */
+  listStalePaying(staleBefore: Date, limit: number, after?: PeeringInvoiceCursor): Promise<PeeringInvoice[]>
   /** Atomically adds `amount` when the resulting spend stays inside `limit`. */
   reserveBudget(
     scope: string,
@@ -187,23 +247,13 @@ export interface IPeeringInvoiceRepository {
     limitMsats: bigint,
     client: DatabaseClient,
   ): Promise<bigint | undefined>
-  /** Adds manual spend even when it exceeds the auto-pay limit. */
-  addBudgetSpend(
-    scope: string,
-    periodStart: Date,
-    periodEnd: Date,
-    amountMsats: bigint,
-    client: DatabaseClient,
-  ): Promise<bigint>
   releaseBudget(scope: string, periodStart: Date, amountMsats: bigint, client: DatabaseClient): Promise<void>
-  /** Current and recent budget counters for the admin console. */
-  listBudgets(): Promise<PeeringBudgetUsage[]>
-  /** Invoice counts in one budget window, optionally for one peer. */
-  countInWindow(
-    peerPubkey: string | undefined,
-    start: Date,
-    end: Date,
-  ): Promise<{ received: number; paid: number; held: number }>
+  /** Budget counters only for the windows being summarised, never the whole history. */
+  listBudgets(windows: Pick<PeeringBudgetWindow, 'scope' | 'periodStart'>[]): Promise<PeeringBudgetUsage[]>
+  /** Invoice counts for many windows in one grouped query, keyed by scope. */
+  countInWindows(windows: PeeringBudgetWindow[]): Promise<Map<string, PeeringInvoiceCounts>>
+  /** Deletes budget windows older than `before`, returning the number removed. */
+  pruneBudgets(before: Date): Promise<number>
 }
 
 export interface IUserSubscriptionRepository {
@@ -232,6 +282,14 @@ export interface IUserSubscriptionRepository {
 
 export interface IUserRepository {
   findByPubkey(pubkey: Pubkey, client?: DatabaseClient): Promise<User | undefined>
+  /**
+   * Writes only the fields `user` supplies. An existing row keeps everything else — admission,
+   * vanish state and the ToS timestamp are never reset by omission — and a missing row is
+   * created with `false` for the flags, except that its vanish state comes from the stored
+   * request-to-vanish events when the caller does not give one.
+   *
+   * Resolves with the number of rows written, so `0` means the row already existed.
+   */
   upsert(user: Partial<User>, client?: DatabaseClient): Promise<number>
   getBalanceByPubkey(pubkey: Pubkey, client?: DatabaseClient): Promise<bigint>
   isVanished(pubkey: Pubkey, client?: DatabaseClient): Promise<boolean>
@@ -254,6 +312,17 @@ export interface Nip05VerificationAdminListQuery {
 export interface INip05VerificationRepository {
   findByPubkey(pubkey: Pubkey): Promise<Nip05Verification | undefined>
   upsert(verification: Nip05Verification): Promise<number>
+  /**
+   * Upsert only while `profileEventId` is still the author's current kind-0
+   * event, decided in the same statement as the write. A slow verification must
+   * not restore an identity that a newer profile already replaced or removed.
+   */
+  upsertIfCurrentProfile?(verification: Nip05Verification, profileEventId: string): Promise<number>
+  /**
+   * Update only the row this re-check read, and only if no newer check has
+   * landed. A profile change or delete in the meantime wins.
+   */
+  updateIfIdentityUnchanged?(verification: Nip05Verification, expected: Nip05Verification): Promise<number>
   findPendingVerifications(updateFrequencyMs: number, maxFailures: number, limit: number): Promise<Nip05Verification[]>
   listForAdmin(query: Nip05VerificationAdminListQuery): Promise<{ rows: Nip05Verification[]; total: number }>
   deleteByPubkey(pubkey: Pubkey): Promise<number>

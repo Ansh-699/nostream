@@ -140,11 +140,15 @@ export class PatchAdminSettingsController implements IController {
       value: redactSettingsValue(path, getByPath(nextUserSettings, path)),
       reload: getSettingsReloadBehavior(path),
     }))
-    appendSettingsAuditLog({
-      action: 'settings.updated',
-      changes: updatedChanges.map(({ path, reload }) => ({ path, reload })),
-      remoteAddress: request.ip,
-    })
+    try {
+      appendSettingsAuditLog({
+        action: 'settings.updated',
+        changes: updatedChanges.map(({ path, reload }) => ({ path, reload })),
+        remoteAddress: request.ip,
+      })
+    } catch (error) {
+      logger.error('Unable to append settings change to the audit log', error)
+    }
     await recordAdminAuditFromRequest('settings.updated', request, {
       changes: updatedChanges.map(({ path, reload }) => ({ path, reload })),
     })
@@ -170,8 +174,24 @@ export class PatchAdminSettingsController implements IController {
   }
 }
 
-const getSettingsReloadBehavior = (path: string): 'hot-reload' | 'restart-required' => {
-  if (path.startsWith('workers.') || path.startsWith('payments') || path.startsWith('network.')) {
+const getSettingsReloadBehavior = (rawPath: string): 'hot-reload' | 'restart-required' => {
+  // The settings writer trims the path and each of its segments (`' dvm '` names `dvm`), so the path is classified in
+  // that form.
+  const path = rawPath
+    .trim()
+    .split('.')
+    .map((segment) => segment.trim())
+    .join('.')
+
+  // A DVM orchestrator is started for each of dvm.workers and keeps the configuration it started with, so a change to
+  // its kinds, command or timeout, or to the list of workers, takes effect at the next start only.
+  if (
+    path.startsWith('workers.') ||
+    path.startsWith('payments') ||
+    path.startsWith('network.') ||
+    path === 'dvm' ||
+    path.startsWith('dvm.')
+  ) {
     return 'restart-required'
   }
 

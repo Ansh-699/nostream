@@ -19,7 +19,11 @@ export interface IWotGraphService {
    */
   getDistance(pubkey: Pubkey): Promise<number | undefined>
   isTrusted(pubkey: Pubkey): Promise<boolean>
-  /** Applies a pubkey's current NIP-02 follow list to the graph. */
+  /**
+   * Stores a pubkey's current NIP-02 follow list. When it can change the
+   * graph, a rebuild follows, at least `wot.minRebuildIntervalSeconds` after
+   * the previous one ended.
+   */
   updateFollowList(pubkey: Pubkey, follows: Pubkey[]): Promise<void>
   /**
    * Fire-and-forget: kicks off the initial graph build without waiting on it,
@@ -84,7 +88,10 @@ export interface IPeeringBuyerService {
     event: Event,
     now?: Date,
   ): Promise<PeeringInvoice>
-  /** Pays a held invoice on operator approval, bypassing the auto-pay budget guard. */
+  /**
+   * Pays a held invoice on operator approval after re-validating it against the
+   * peer's current configuration, terms and budget.
+   */
   approve(paymentHash: string, now?: Date): Promise<PeeringInvoice>
   /** Rejects a held invoice without paying it. */
   reject(paymentHash: string): Promise<PeeringInvoice>
@@ -92,7 +99,7 @@ export interface IPeeringBuyerService {
   list(statuses?: PeeringInvoiceStatus[], limit?: number): Promise<PeeringInvoice[]>
   /** Spend, remaining budget and invoice counts for the current period. */
   budgetSummary(now?: Date): Promise<PeeringBudgetSummary[]>
-  /** Finishes invoices left in PAYING by a restart, before retrying anything. */
+  /** Reconciles every PAYING invoice past the settle grace, oldest activity first. */
   recover(now?: Date): Promise<number>
 }
 

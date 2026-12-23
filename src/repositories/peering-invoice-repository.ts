@@ -2,11 +2,13 @@ import { DatabaseClient } from '../@types/base'
 import {
   DBPeeringInvoice,
   PeeringBudgetUsage,
+  PeeringBudgetWindow,
   PeeringInvoice,
+  PeeringInvoiceCounts,
   PeeringInvoiceReason,
   PeeringInvoiceStatus,
 } from '../@types/peering'
-import { IPeeringInvoiceRepository } from '../@types/repositories'
+import { IPeeringInvoiceRepository, PeeringInvoiceCursor } from '../@types/repositories'
 import { createLogger } from '../factories/logger-factory'
 import { fromBuffer, toBuffer } from '../utils/transform'
 
@@ -59,6 +61,7 @@ const fromRow = (row: DBPeeringInvoice): PeeringInvoice => ({
 })
 
 const firstRow = (result: any): any => (Array.isArray(result) ? result[0] : result?.rows?.[0])
+const allRows = (result: any): any[] => (Array.isArray(result) ? result : Array.isArray(result?.rows) ? result.rows : [])
 
 export class PeeringInvoiceRepository implements IPeeringInvoiceRepository {
   public constructor(private readonly dbClient: DatabaseClient) {}
@@ -75,7 +78,7 @@ export class PeeringInvoiceRepository implements IPeeringInvoiceRepository {
   public async insertIfNew(
     invoice: PeeringInvoice,
     client: DatabaseClient = this.dbClient,
-  ): Promise<{ inserted: boolean; invoice: PeeringInvoice }> {
+  ): Promise<{ inserted: boolean; invoice: PeeringInvoice; peerMismatch: boolean }> {
     const rows = await client<DBPeeringInvoice>('peering_invoices')
       .insert(toRow(invoice))
       .onConflict('payment_hash')
@@ -83,12 +86,18 @@ export class PeeringInvoiceRepository implements IPeeringInvoiceRepository {
       .returning('*')
 
     if (rows.length > 0) {
-      return { inserted: true, invoice: fromRow(rows[0]) }
+      return { inserted: true, invoice: fromRow(rows[0]), peerMismatch: false }
     }
 
     const existing = await this.findByHash(invoice.paymentHash, client)
     if (!existing) {
       throw new Error(`Unable to load peering invoice ${invoice.paymentHash}`)
+    }
+
+    // A second peer must not claim (or inflate) another peer's row. Leave the
+    // stored row alone and let the buyer service hold it for review.
+    if (existing.peerPubkey.toLowerCase() !== invoice.peerPubkey.toLowerCase()) {
+      return { inserted: false, invoice: existing, peerMismatch: true }
     }
 
     const now = new Date()
@@ -101,12 +110,13 @@ export class PeeringInvoiceRepository implements IPeeringInvoiceRepository {
       .returning('*')
 
     if (updatedRows.length > 0) {
-      return { inserted: false, invoice: fromRow(updatedRows[0]) }
+      return { inserted: false, invoice: fromRow(updatedRows[0]), peerMismatch: false }
     }
 
     return {
       inserted: false,
       invoice: (await this.findByHash(invoice.paymentHash, client)) ?? existing,
+      peerMismatch: false,
     }
   }
 
@@ -129,6 +139,7 @@ export class PeeringInvoiceRepository implements IPeeringInvoiceRepository {
       >
     >,
     client: DatabaseClient = this.dbClient,
+    onlyFrom?: PeeringInvoiceStatus[],
   ): Promise<PeeringInvoice | undefined> {
     const patch: Record<string, unknown> = { updated_at: new Date() }
     if (changes.status !== undefined) {
@@ -168,10 +179,14 @@ export class PeeringInvoiceRepository implements IPeeringInvoiceRepository {
       patch.payment_activity_at = changes.paymentActivityAt
     }
 
-    const rows = await client<DBPeeringInvoice>('peering_invoices')
-      .where({ payment_hash: paymentHash })
-      .update(patch)
-      .returning('*')
+    if (onlyFrom?.length === 0) {
+      return undefined
+    }
+    const query = client<DBPeeringInvoice>('peering_invoices').where({ payment_hash: paymentHash })
+    if (onlyFrom) {
+      query.whereIn('status', onlyFrom)
+    }
+    const rows = await query.update(patch).returning('*')
 
     return rows.length > 0 ? fromRow(rows[0]) : undefined
   }
@@ -314,6 +329,49 @@ export class PeeringInvoiceRepository implements IPeeringInvoiceRepository {
     return rows.map(fromRow)
   }
 
+  /**
+   * Stuck payments are the oldest ones. Order by last wallet activity so a
+   * capped page never hides them, and page by `(payment_activity_at,
+   * payment_hash)` so a pass can walk the whole backlog.
+   */
+  public async listStalePaying(
+    staleBefore: Date,
+    limit: number,
+    after?: PeeringInvoiceCursor,
+  ): Promise<PeeringInvoice[]> {
+    const query = this.dbClient<DBPeeringInvoice>('peering_invoices')
+      .where('status', PeeringInvoiceStatus.PAYING)
+      .where((stale) => stale.whereNull('payment_activity_at').orWhere('payment_activity_at', '<', staleBefore))
+      .orderBy([
+        { column: 'payment_activity_at', order: 'asc', nulls: 'first' },
+        { column: 'payment_hash', order: 'asc' },
+      ])
+      .limit(limit)
+
+    if (after) {
+      query.where((builder) => {
+        if (after.paymentActivityAt === null) {
+          builder
+            .where((nulls) =>
+              nulls.whereNull('payment_activity_at').andWhere('payment_hash', '>', after.paymentHash),
+            )
+            .orWhereNotNull('payment_activity_at')
+        } else {
+          builder
+            .where('payment_activity_at', '>', after.paymentActivityAt)
+            .orWhere((same) =>
+              same
+                .where('payment_activity_at', '=', after.paymentActivityAt)
+                .andWhere('payment_hash', '>', after.paymentHash),
+            )
+        }
+      })
+    }
+
+    const rows = await query
+    return rows.map(fromRow)
+  }
+
   public async reserveBudget(
     scope: string,
     periodStart: Date,
@@ -332,7 +390,7 @@ export class PeeringInvoiceRepository implements IPeeringInvoiceRepository {
        WHERE CAST(? AS bigint) <= CAST(? AS bigint)
        ON CONFLICT (scope, period_start) DO UPDATE
        SET spent_msats = peering_budgets.spent_msats + EXCLUDED.spent_msats,
-           period_end = EXCLUDED.period_end
+           period_end = GREATEST(peering_budgets.period_end, EXCLUDED.period_end)
        WHERE peering_budgets.spent_msats <= CAST(? AS bigint) - CAST(? AS bigint)
        RETURNING spent_msats`,
       [
@@ -355,30 +413,6 @@ export class PeeringInvoiceRepository implements IPeeringInvoiceRepository {
     return BigInt(row.spent_msats)
   }
 
-  public async addBudgetSpend(
-    scope: string,
-    periodStart: Date,
-    periodEnd: Date,
-    amountMsats: bigint,
-    client: DatabaseClient,
-  ): Promise<bigint> {
-    if (amountMsats < 0n) {
-      throw new Error('budget spend amount must be non-negative')
-    }
-
-    const result = await client.raw(
-      `INSERT INTO peering_budgets (scope, period_start, period_end, spent_msats)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT (scope, period_start) DO UPDATE
-       SET spent_msats = peering_budgets.spent_msats + EXCLUDED.spent_msats,
-           period_end = EXCLUDED.period_end
-       RETURNING spent_msats`,
-      [scope, periodStart, periodEnd, amountMsats.toString()],
-    )
-
-    return BigInt(firstRow(result).spent_msats)
-  }
-
   public async releaseBudget(
     scope: string,
     periodStart: Date,
@@ -397,31 +431,20 @@ export class PeeringInvoiceRepository implements IPeeringInvoiceRepository {
     )
   }
 
-  public async countInWindow(
-    peerPubkey: string | undefined,
-    start: Date,
-    end: Date,
-  ): Promise<{ received: number; paid: number; held: number }> {
-    const result = await this.dbClient.raw(
-      `SELECT COUNT(*) AS received,
-              COUNT(*) FILTER (WHERE status = 'paid') AS paid,
-              COUNT(*) FILTER (WHERE status IN ('held', 'failed')) AS held
-       FROM peering_invoices
-       WHERE created_at >= ? AND created_at < ?
-       ${peerPubkey ? 'AND peer_pubkey = ?' : ''}`,
-      peerPubkey ? [start, end, toBuffer(peerPubkey)] : [start, end],
-    )
-    const row = firstRow(result) ?? {}
-
-    return {
-      received: Number(row.received ?? 0),
-      paid: Number(row.paid ?? 0),
-      held: Number(row.held ?? 0),
+  public async listBudgets(
+    windows: Pick<PeeringBudgetWindow, 'scope' | 'periodStart'>[],
+  ): Promise<PeeringBudgetUsage[]> {
+    if (!windows.length) {
+      return []
     }
-  }
 
-  public async listBudgets(): Promise<PeeringBudgetUsage[]> {
-    const rows = await this.dbClient<any>('peering_budgets').orderBy('period_start', 'desc')
+    // The primary key is (scope, period_start), so the composite condition reads
+    // only the windows the admin request is about instead of the whole history.
+    const placeholders = windows.map(() => '(?, ?)').join(', ')
+    const bindings = windows.flatMap((window) => [window.scope, window.periodStart])
+    const rows = await this.dbClient<any>('peering_budgets')
+      .whereRaw(`(scope, period_start) in (${placeholders})`, bindings)
+      .orderBy('period_start', 'desc')
 
     return rows.map((row) => ({
       scope: row.scope,
@@ -429,5 +452,49 @@ export class PeeringInvoiceRepository implements IPeeringInvoiceRepository {
       periodEnd: row.period_end,
       spentMsats: BigInt(row.spent_msats),
     }))
+  }
+
+  public async countInWindows(windows: PeeringBudgetWindow[]): Promise<Map<string, PeeringInvoiceCounts>> {
+    if (!windows.length) {
+      return new Map()
+    }
+
+    // One query for the global window and every peer window. A null peer is the
+    // global scope: it joins all invoices inside its own time range.
+    const values = windows.map(() => '(?::text, ?::bytea, ?::timestamptz, ?::timestamptz)').join(', ')
+    const bindings = windows.flatMap((window) => [
+      window.scope,
+      window.peerPubkey ? toBuffer(window.peerPubkey) : null,
+      window.periodStart,
+      window.periodEnd,
+    ])
+    const result = await this.dbClient.raw(
+      `SELECT w.scope AS scope,
+              COUNT(i.payment_hash) AS received,
+              COUNT(*) FILTER (WHERE i.status = 'paid') AS paid,
+              COUNT(*) FILTER (WHERE i.status IN ('held', 'failed')) AS held
+       FROM (VALUES ${values}) AS w(scope, peer_pubkey, window_start, window_end)
+       LEFT JOIN peering_invoices i
+         ON (w.peer_pubkey IS NULL OR i.peer_pubkey = w.peer_pubkey)
+        AND i.created_at >= w.window_start
+        AND i.created_at < w.window_end
+       GROUP BY w.scope`,
+      bindings,
+    )
+
+    return new Map(
+      allRows(result).map((row) => [
+        String(row.scope),
+        {
+          received: Number(row.received ?? 0),
+          paid: Number(row.paid ?? 0),
+          held: Number(row.held ?? 0),
+        },
+      ]),
+    )
+  }
+
+  public async pruneBudgets(before: Date): Promise<number> {
+    return this.dbClient('peering_budgets').where('period_end', '<', before).delete()
   }
 }

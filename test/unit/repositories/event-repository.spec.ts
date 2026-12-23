@@ -11,10 +11,11 @@ chai.use(sinonChai)
 
 const { expect } = chai
 
-import { ContextMetadataKey, EventDeduplicationMetadataKey, EventTags } from '../../../src/constants/base'
+import { ContextMetadataKey, EventDeduplicationMetadataKey, EventKinds, EventTags } from '../../../src/constants/base'
 import { DatabaseClient } from '../../../src/@types/base'
 import { EventRepository } from '../../../src/repositories/event-repository'
 import { MAX_IMPORTED_DELETION_TARGETS } from '../../../src/services/event-import-service'
+import { createRecordingKnex } from './recording-knex'
 
 describe('EventRepository', () => {
   let repository: IEventRepository
@@ -1110,6 +1111,40 @@ describe('EventRepository', () => {
     })
   })
 
+  describe('hasActiveRequestToVanish', () => {
+    const pubkey = '22'.repeat(32)
+
+    it('reads the primary, not the replica', async () => {
+      const primary = createRecordingKnex()
+      const replica = createRecordingKnex()
+      primary.respondWith([{ event_id: Buffer.alloc(32) }])
+
+      const result = await new EventRepository(primary.db, replica.db).hasActiveRequestToVanish(pubkey)
+
+      expect(result).to.equal(true)
+      expect(primary.queries).to.have.length(1)
+      expect(replica.queries).to.be.empty
+    })
+
+    it('runs one bounded query on the client it is given', async () => {
+      const primary = createRecordingKnex()
+      const replica = createRecordingKnex()
+      const transaction = createRecordingKnex()
+
+      const result = await new EventRepository(primary.db, replica.db).hasActiveRequestToVanish(pubkey, transaction.db)
+
+      expect(result).to.equal(false)
+      expect(transaction.queries).to.deep.equal([
+        {
+          sql: 'select "event_id" from "events" where "event_pubkey" = $1 and "event_kind" = $2 and "deleted_at" is null limit $3',
+          bindings: [Buffer.from(pubkey, 'hex'), EventKinds.REQUEST_TO_VANISH, 1],
+        },
+      ])
+      expect(primary.queries).to.be.empty
+      expect(replica.queries).to.be.empty
+    })
+  })
+
   describe('deleteExpiredAndRetained', () => {
     it('returns zero counts when retention is disabled', async () => {
       const result = await repository.deleteExpiredAndRetained({ maxDays: 0 })
@@ -1148,6 +1183,93 @@ describe('EventRepository', () => {
           .deleteExpiredAndRetained(options)
           .toString()
           .replace(/'\d{4}-\d{2}-\d{2}[ T][^']*'/g, '<now>')
+  describe('event bans', () => {
+    const id = '33'.repeat(32)
+
+    it('bans an id and deletes the stored copy in one transaction', async () => {
+      const primary = createRecordingKnex()
+      const replica = createRecordingKnex()
+      primary.respondWith([], [], 1, 1)
+
+      await new EventRepository(primary.db, replica.db).banEvent(id, 'spam')
+
+      // The lock that makes the ban wait for the inserts in flight comes first, inside the transaction.
+      expect(primary.steps).to.deep.equal(['begin', 'set', 'lock', 'insert', 'update', 'commit'])
+      expect(primary.queries[0].sql).to.equal("set local lock_timeout = '5s'")
+      expect(primary.queries[1].sql).to.equal('lock table events in share row exclusive mode')
+      primary.queries.splice(0, 2)
+      expect(primary.queries[0].sql).to.equal(
+        'insert into "banned_events" ("event_id", "reason") values ($1, $2) on conflict ("event_id") do update set "reason" = excluded."reason"',
+      )
+      expect(primary.queries[0].bindings).to.deep.equal([Buffer.from(id, 'hex'), 'spam'])
+      expect(primary.queries[1].sql).to.equal(
+        'update "events" set "deleted_at" = now() where "event_id" = $1 and "deleted_at" is null',
+      )
+      expect(primary.queries[1].bindings).to.deep.equal([Buffer.from(id, 'hex')])
+      expect(replica.queries).to.be.empty
+    })
+
+    it('stores no reason as null', async () => {
+      const primary = createRecordingKnex()
+      primary.respondWith([], [], 1, 0)
+
+      await new EventRepository(primary.db, createRecordingKnex().db).banEvent(id)
+
+      expect(primary.queries[2].bindings).to.deep.equal([Buffer.from(id, 'hex'), null])
+    })
+
+    it('says whether unbanning removed a ban', async () => {
+      const primary = createRecordingKnex()
+      primary.respondWith(1, 0)
+      const repo = new EventRepository(primary.db, createRecordingKnex().db)
+
+      expect(await repo.unbanEvent(id)).to.equal(true)
+      expect(await repo.unbanEvent(id)).to.equal(false)
+      expect(primary.queries[0].sql).to.equal('delete from "banned_events" where "event_id" = $1')
+    })
+
+    it('reads whether an id is banned from the primary, not the replica', async () => {
+      const primary = createRecordingKnex()
+      const replica = createRecordingKnex()
+      primary.respondWith([{ event_id: Buffer.from(id, 'hex') }], [])
+      const repo = new EventRepository(primary.db, replica.db)
+
+      expect(await repo.isEventBanned(id)).to.equal(true)
+      expect(await repo.isEventBanned(id)).to.equal(false)
+      expect(replica.queries).to.be.empty
+    })
+
+    it('reads whether an event is stored from the primary, without any visibility filter', async () => {
+      const primary = createRecordingKnex()
+      const replica = createRecordingKnex()
+      primary.respondWith([{ event_id: Buffer.from(id, 'hex') }], [])
+      const repo = new EventRepository(primary.db, replica.db)
+
+      expect(await repo.isEventStored(id)).to.equal(true)
+      expect(await repo.isEventStored(id)).to.equal(false)
+      expect(primary.queries[0].sql).to.equal('select "event_id" from "events" where "event_id" = $1 limit $2')
+      expect(replica.queries).to.be.empty
+    })
+
+    it('lists the banned ids as hex with their reasons, newest first', async () => {
+      const primary = createRecordingKnex()
+      primary.respondWith([
+        { event_id: Buffer.from(id, 'hex'), reason: 'spam' },
+        { event_id: Buffer.from('44'.repeat(32), 'hex'), reason: null },
+      ])
+
+      const banned = await new EventRepository(primary.db, createRecordingKnex().db).findBannedEvents()
+
+      expect(banned).to.deep.equal([
+        { id, reason: 'spam' },
+        { id: '44'.repeat(32), reason: null },
+      ])
+      expect(primary.queries[0].sql).to.equal(
+        'select "event_id", "reason" from "banned_events" order by "banned_at" desc',
+      )
+    })
+  })
+
 
       it('purges as before when no plan has its own retention', () => {
         expect(purge({ maxDays: 7, planRetention: [] })).to.equal(purge({ maxDays: 7 }))

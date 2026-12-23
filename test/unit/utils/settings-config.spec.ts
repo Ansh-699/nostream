@@ -26,6 +26,12 @@ import {
   withSettingsWriteLock,
 } from '../../../src/utils/settings-config'
 import { getSettingsFilePath, getSettingsWriteLockPath } from '../../../src/utils/settings-paths'
+import {
+  DEFAULT_WOT_MAX_EDGES,
+  DEFAULT_WOT_MAX_FOLLOW_LIST_READS,
+  DEFAULT_WOT_MAX_PUBKEYS,
+  DEFAULT_WOT_MIN_REBUILD_INTERVAL_SECONDS,
+} from '../../../src/services/wot-graph-service'
 import { toBech32 } from '../../../src/utils/transform'
 import {
   getGuidedSettingCategory,
@@ -670,6 +676,27 @@ describe('settings-config', () => {
     }
   })
 
+  describe('nip05.proxy', () => {
+    const withNip05 = (nip05: Record<string, unknown>) =>
+      validateSettings({
+        info: { relay_url: 'wss://relay.example.com', name: 'Test Relay' },
+        network: { maxPayloadSize: 1024 },
+        nip05,
+      } as any).filter((issue) => issue.path.startsWith('nip05'))
+
+    it('accepts disabled, pin and no value', () => {
+      expect(withNip05({ mode: 'disabled', proxy: 'disabled' })).to.deep.equal([])
+      expect(withNip05({ mode: 'disabled', proxy: 'pin' })).to.deep.equal([])
+      expect(withNip05({ mode: 'disabled' })).to.deep.equal([])
+    })
+
+    it('rejects any other value', () => {
+      const issues = withNip05({ mode: 'disabled', proxy: 'env' })
+
+      expect(issues).to.deep.equal([{ path: 'nip05.proxy', message: 'proxy must be disabled or pin' }])
+    })
+  })
+
   describe('pubkey lists', () => {
     const hex = 'ab'.repeat(32)
     const withLimits = (event: Record<string, unknown>) =>
@@ -856,6 +883,49 @@ describe('settings-config', () => {
     it('does not validate the limits while the feature is off', () => {
       expect(nip77Issues({ enabled: false, maxEventsPerSession: 0 })).to.deep.equal([])
     })
+  })
+
+  describe('wot rebuild settings', () => {
+    const wotIssues = (wot: any) =>
+      validateSettings({ info: { relay_url: 'wss://test.relay', name: 'test' }, network: {}, wot } as any).filter(
+        (issue) => issue.path.startsWith('wot'),
+      )
+
+    it('accepts the shipped defaults', () => {
+      expect(
+        wotIssues({
+          enabled: true,
+          seedPubkey: 'a'.repeat(64),
+          minimumFollowers: 1,
+          maxDepth: 2,
+          maxPubkeys: DEFAULT_WOT_MAX_PUBKEYS,
+          maxFollowListReads: DEFAULT_WOT_MAX_FOLLOW_LIST_READS,
+          maxEdges: DEFAULT_WOT_MAX_EDGES,
+          minRebuildIntervalSeconds: DEFAULT_WOT_MIN_REBUILD_INTERVAL_SECONDS,
+          refreshIntervalHours: 24,
+        }),
+      ).to.deep.equal([])
+    })
+
+    for (const key of ['maxPubkeys', 'maxFollowListReads', 'maxEdges']) {
+      for (const bad of [0, -1, 1.5, '10', Number.NaN, Number.MAX_SAFE_INTEGER + 2]) {
+        it(`rejects ${key} = ${String(bad)}`, () => {
+          expect(wotIssues({ [key]: bad }).map((issue) => issue.path)).to.deep.equal([`wot.${key}`])
+        })
+      }
+    }
+
+    it('accepts 0 for minRebuildIntervalSeconds', () => {
+      expect(wotIssues({ minRebuildIntervalSeconds: 0 })).to.deep.equal([])
+    })
+
+    for (const bad of [-1, 1.5, '10', Number.NaN]) {
+      it(`rejects minRebuildIntervalSeconds = ${String(bad)}`, () => {
+        expect(wotIssues({ minRebuildIntervalSeconds: bad }).map((issue) => issue.path)).to.deep.equal([
+          'wot.minRebuildIntervalSeconds',
+        ])
+      })
+    }
   })
 
   describe('subscription plan settings', () => {

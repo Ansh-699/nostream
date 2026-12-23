@@ -352,6 +352,8 @@ export interface Dvm {
 
 export type Nip05Mode = 'enabled' | 'passive' | 'disabled'
 
+export type Nip05Proxy = 'disabled' | 'pin'
+
 export interface Nip45Settings {
   enabled?: boolean
 }
@@ -439,6 +441,12 @@ export interface Nip05Settings {
   maxConsecutiveFailures?: number
   domainWhitelist?: string[]
   domainBlacklist?: string[]
+  /**
+   * How verification requests reach the internet. `disabled` (the default) connects directly and ignores HTTPS_PROXY.
+   * `pin` goes through the proxy in HTTPS_PROXY, but resolves the host here and asks the proxy for the address that
+   * was checked.
+   */
+  proxy?: Nip05Proxy
 }
 
 export interface AdminNip98Settings {
@@ -477,8 +485,23 @@ export interface WoTSettings {
    */
   maxDepth: number
   /**
+   * Most distinct pubkeys one rebuild counts followers for. A rebuild that
+   * reaches a limit stops, logs which one, and keeps the graph built so far.
+   * Defaults to 500000.
+   */
+  maxPubkeys: number
+  /** Most follow lists one rebuild reads. Defaults to 10000. */
+  maxFollowListReads: number
+  /** Most follows one rebuild counts, each listed account once per list. Defaults to 2000000. */
+  maxEdges: number
+  /**
+   * Seconds a rebuild asked for by a contact-list update waits after the
+   * previous rebuild ended. 0 rebuilds at once. Defaults to 60.
+   */
+  minRebuildIntervalSeconds: number
+  /**
    * Reserved for a future periodic full consistency rebuild, on top of the
-   * real-time updates already applied as kind-3 events are ingested. Not
+   * rebuilds already triggered as kind-3 events are ingested. Not
    * yet consumed by any code — no background worker reads this field.
    * Defaults to 24.
    */

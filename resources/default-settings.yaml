@@ -78,6 +78,10 @@ nip05:
   domainWhitelist: []
   # Block authors with NIP-05 at these domains
   domainBlacklist: []
+  # How verification requests reach the internet. 'disabled' connects directly and ignores HTTPS_PROXY.
+  # 'pin' goes through the proxy in HTTPS_PROXY, but the relay resolves the host itself and asks the proxy
+  # to connect to the address it checked, so a proxy cannot send the request to a private address.
+  proxy: disabled
 nip42:
   # When true, clients must AUTH (NIP-42) as the event author before publishing.
   # Advertised in NIP-11 as limitation.restricted_writes (not auth_required).
@@ -140,8 +144,8 @@ nip66:
   historyRetentionHours: 0
 wot:
   # Web of Trust graph. When enabled, the relay builds a trust graph rooted
-  # at seedPubkey from NIP-02 contact lists, updated in real time as kind-3
-  # events arrive.
+  # at seedPubkey from NIP-02 contact lists, and rebuilds it as kind-3
+  # events from accounts in the graph arrive.
   enabled: false
   # The relay owner's pubkey in hex. This is the root of the trust graph.
   # Required when enabled is true.
@@ -151,6 +155,17 @@ wot:
   minimumFollowers: 1
   # How many hops out from seedPubkey the trust graph extends.
   maxDepth: 2
+  # Limits on one rebuild. A rebuild that reaches one stops, logs which one,
+  # and keeps the graph built so far, so it can only trust fewer accounts.
+  # Most distinct pubkeys a rebuild counts followers for.
+  maxPubkeys: 500000
+  # Most follow lists a rebuild reads.
+  maxFollowListReads: 10000
+  # Most follows a rebuild counts (each account a list names, once).
+  maxEdges: 2000000
+  # Seconds a rebuild triggered by a contact list waits after the previous
+  # rebuild ended. Updates in the meantime share one rebuild. 0 rebuilds at once.
+  minRebuildIntervalSeconds: 60
   # Reserved for a future periodic rebuild; not yet read by any code.
   refreshIntervalHours: 24
 nip56:
@@ -258,6 +273,8 @@ eventStore:
   # Only postgres for now. Changing it needs a restart.
   backend: postgres
 dvm:
+  # One orchestrator starts for each worker and keeps the configuration it started with, so a change here needs a
+  # restart.
   workers: []
 limits:
   # Every `period` below is a count of milliseconds, and `rate` is how many hits
@@ -326,6 +343,8 @@ limits:
       - "::1"
       - "10.10.10.1"
       - "::ffff:10.10.10.1"
+    # Addresses that cannot open a connection or make an HTTP request. An address in ipWhitelist is never refused.
+    ipBlacklist: []
   event:
     retention:
       maxDays: -1

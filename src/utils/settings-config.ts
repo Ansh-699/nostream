@@ -841,7 +841,8 @@ export const setByPath = (
     current = current[token.index]
     // Same rule one level down: an entry the settings hold is the operator's, and its missing fields are not
     // filled from the default entry at that index.
-    currentDefaults = existing === undefined && Array.isArray(currentDefaults) ? currentDefaults[token.index] : undefined
+    currentDefaults =
+      existing === undefined && Array.isArray(currentDefaults) ? currentDefaults[token.index] : undefined
   }
 
   const last = tokens[tokens.length - 1]
@@ -1426,6 +1427,11 @@ export const validateSettings = (settings: Settings): ValidationIssue[] => {
     })
   }
 
+  const nip05Proxy = settings.nip05?.proxy
+  if (!isNil(nip05Proxy) && nip05Proxy !== 'disabled' && nip05Proxy !== 'pin') {
+    issues.push({ path: 'nip05.proxy', message: 'proxy must be disabled or pin' })
+  }
+
   const nip66 = settings.nip66
   if (nip66?.historyRetentionRuns !== undefined) {
     const runs = nip66.historyRetentionRuns
@@ -1452,6 +1458,24 @@ export const validateSettings = (settings: Settings): ValidationIssue[] => {
         issues.push({ path: `nip77.${key}`, message: `${key} must be a positive integer` })
       }
     }
+  }
+
+  const wot = settings.wot
+  for (const key of ['maxPubkeys', 'maxFollowListReads', 'maxEdges'] as const) {
+    const value = wot?.[key]
+    if (typeof value === 'number' && !(Number.isSafeInteger(value) && value > 0)) {
+      issues.push({ path: `wot.${key}`, message: `${key} must be a positive integer` })
+    }
+  }
+  const minRebuildIntervalSeconds = wot?.minRebuildIntervalSeconds
+  if (
+    typeof minRebuildIntervalSeconds === 'number' &&
+    !(Number.isSafeInteger(minRebuildIntervalSeconds) && minRebuildIntervalSeconds >= 0)
+  ) {
+    issues.push({
+      path: 'wot.minRebuildIntervalSeconds',
+      message: 'minRebuildIntervalSeconds must be 0 or a positive integer',
+    })
   }
 
   validateSubscriptionPlans(settings.payments?.subscriptionPlans, issues)

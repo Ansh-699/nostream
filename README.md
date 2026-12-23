@@ -1,5 +1,11 @@
 # [nostream](https://github.com/cameri/nostream)
 
+> [!IMPORTANT]
+> **v3 development ends on 31 December 2026.**
+> From **1 January 2027**, new features ship only in **v4**, the Rust rewrite under `rewrite/main`.
+> v3 receives security and bug fixes until **30 June 2027**.
+> Relay operators on v3 should plan the move to v4 before that date.
+
 <p align="center">
   <img alt="nostream logo" height="256px" width="256px" src=".github/assets/logo.jpg" />
 </p>
@@ -62,6 +68,30 @@ Start with the guide for what you want to do; the README stays short on purpose.
 
 ## Features
 
+### Run it your way
+
+Public, paid, or private: the same relay, no fork. Admission fees settle over Lightning ([ZEBEDEE, Nodeless, OpenNode, LNbits, LNURL or NWC](docs/PAYMENTS.md)), invite-only groups run on NIP-43 invite codes, and the relay can be reached as a Tor or I2P hidden service by adding a flag to `nostream start`.
+
+### It defends itself
+
+Rate limits (EWMA or sliding window) on events, messages and admission checks, adaptive proof-of-work, and limits on event size and `created_at`. Spam is stopped at the relay's door. See [Configuration](CONFIGURATION.md) for every limit.
+
+### It tells you when it's wrong
+
+Network health probes (NIP-66, off by default; set `nip66.enabled: true` to turn them on) check DNS, TLS, WebSocket response time and the NIP-11 document from the relay host, so you notice drift in your own setup. They cannot see a firewall that only blocks outside clients. The settings editor in the admin console validates a change and keeps a backup it can restore.
+
+### Peering
+
+Relays advertise peering terms in their NIP-11 document, authenticate each other with NIP-42, and sync with NIP-77 and a live feed, so a community relay can hold its own scope and fetch the rest from peers instead of ingesting everything. On-demand requests, owner-attested peering and paid peering with Lightning settlement and budgeted auto-pay are covered in [Peering](docs/PEERING.md).
+
+### Operator console
+
+A login-protected web console at `/admin` shows live metrics, network health and peering status, and has a validated settings editor with a restore button and operator notifications with a delivery history. No SSH needed.
+
+It is off by default. To turn it on, set `admin.enabled: true` in `.nostr/settings.yaml` and put a login password in `.env` as `ADMIN_PASSWORD` (or set `admin.passwordHash` in the settings), then restart the relay and open `/admin`. See [Configuration](CONFIGURATION.md) for the other `admin.*` settings.
+
+### Protocol support
+
 NIPs and MIPs with a relay-specific implementation are listed here.
 
 - [x] NIP-01: Basic protocol flow description
@@ -91,6 +121,7 @@ NIPs and MIPs with a relay-specific implementation are listed here.
 - [x] NIP-62: Request to Vanish
 - [x] NIP-65: Relay List Metadata
 - [x] NIP-77: Negentropy Synchronization
+- [x] NIP-86: Relay Management API
 
 - [x] Marmot Protocol [MIPs 00–03](https://github.com/marmot-protocol/marmot): E2EE group messaging over Nostr — kinds 443, 444, 445, 10051 and 30443, with `supported_mips` advertised in the NIP-11 relay information document
 
@@ -200,6 +231,7 @@ walkthrough, see the development quick start in
 ## Configuration
 
 You can change the default folder by setting the `NOSTR_CONFIG_DIR` environment variable to a different path.
+The `nostream` CLI mounts that folder into the relay container, so `nostream start` runs with the settings in it.
 
 Run nostream using one of the quick-start guides at least once and `nostream/.nostr/settings.yaml` will be created.
 Any changes made to the settings file will be read on the next start.
