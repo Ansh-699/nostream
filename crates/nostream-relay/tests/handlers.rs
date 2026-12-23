@@ -1,10 +1,10 @@
 //! The five handlers over a real socket. Carries the behaviour of
 //! `test/unit/handlers/event-message-handler.spec.ts` (200 cases),
 //! `subscribe-message-handler.spec.ts` (58), `count-message-handler.spec.ts` (10),
-//! `auth-message-handler.spec.ts` (12) and `unsubscribe-message-handler.spec.ts` (1). One
-//! exception, `a_close_during_the_invite_mint_leaves_the_event_but_not_the_read`,
-//! drives the two handlers directly so its `CLOSE` is ordered against a held mint by
-//! program order, not a timer.
+//! `auth-message-handler.spec.ts` (12) and `unsubscribe-message-handler.spec.ts` (1). Two
+//! exceptions, `a_close_aborts_an_in_flight_read_without_a_frame` and
+//! `a_close_during_the_invite_mint_leaves_the_event_but_not_the_read`, drive the handlers
+//! directly so their `CLOSE` is ordered by program order, not a timer.
 //!
 //! Every assertion is a frame as received, byte for byte, which is what makes these a port
 //! rather than an approximation. The EVENT pipeline's reason strings are pinned one test per
@@ -27,7 +27,7 @@ use nostream_config::settings::{
 use nostream_core::Event;
 use nostream_core::clock::TestClock;
 use nostream_core::filter::Filter;
-use nostream_core::messages::{SubscribeMessage, UnsubscribeMessage};
+use nostream_core::messages::{ClientMessage, SubscribeMessage, UnsubscribeMessage};
 use nostream_relay::connection::Connection;
 use nostream_relay::relay_key::RelayKeySource;
 use nostream_relay::sink::FrameSink;
@@ -466,6 +466,40 @@ async fn the_handler_scales_difficulty_above_floor_as_accepted_events_arrive() {
     assert!(
         frame.ends_with(&format!(r#"false,"pow: difficulty {observed}<3"]"#)),
         "second event is rejected because recorded load raised required difficulty above floor: {frame}"
+    );
+}
+
+#[tokio::test]
+async fn the_pow_gate_reads_the_rate_at_the_configured_period() {
+    let configured = settings_with(event_limits(EventLimits {
+        pow: Some(AdaptivePowSettings {
+            enabled: true,
+            floor_bits: 0,
+            ceiling_bits: 16,
+            target_events_per_second: 0.5,
+            period_ms: 1_000,
+            wot_thresholds: None,
+        }),
+        ..Default::default()
+    }));
+    let server = start(Fixture::new(configured)).await;
+
+    let first = signed_event(&CLIENT_SECRET, 1, vec![], "first", NOW_SECS);
+    assert_eq!(
+        send_event(&server, &first).await,
+        format!(r#"["OK","{}",true,""]"#, first.id),
+        "first event with 0 difficulty is accepted at the zero floor"
+    );
+
+    // The accepted event advanced context.pow. At target_events_per_second = 0.5 and
+    // period_ms = 1_000, one event yields ln(2) ~0.693 ev/s (> 0.5 target), scaling
+    // required difficulty to 7.
+    let second = signed_event(&CLIENT_SECRET, 1, vec![], "second", NOW_SECS);
+    let frame = send_event(&server, &second).await;
+    let observed = nostream_core::pow::leading_zero_bits(second.id.as_bytes());
+    assert!(
+        frame.ends_with(&format!(r#"false,"pow: difficulty {observed}<7"]"#)),
+        "second event is rejected because the rate at its period raised required difficulty above floor: {frame}"
     );
 }
 
@@ -1567,29 +1601,107 @@ async fn eose_hints_send_auth_without_finish_when_a_match_was_withheld() {
 
 #[tokio::test]
 async fn a_close_aborts_an_in_flight_read_without_a_frame() {
-    let stored = signed_event(&CLIENT_SECRET, 1, vec![], "stored", NOW_SECS);
     let fixture = Fixture::new(settings());
     let gate = fixture.events.gate_reads();
-    fixture.seed_event(stored).await;
+    fixture
+        .seed_event(signed_event(&CLIENT_SECRET, 1, vec![], "stored", NOW_SECS))
+        .await;
 
-    let server = start(fixture).await;
-    let (mut client, _challenge) = server.connect().await;
+    let (sink, mut frames) = FrameSink::channel(1024 * 1024, None);
+    let connection = Arc::new(Connection::new(
+        "127.0.0.1".to_owned(),
+        nostream_core::nip42::Nip42Session::with_challenge("challenge", 0),
+        Arc::new(nostream_relay::metrics::RelayMetrics::default()),
+    ));
+    let context = Arc::new(fixture.context(
+        Arc::new(TestClock::new(NOW_MS)),
+        relay_keys(),
+        Arc::clone(&connection),
+        sink,
+    ));
+    let filters = vec![Filter {
+        kinds: Some(vec![nostream_core::Kind(1)]),
+        ..Default::default()
+    }];
 
-    client.send(r#"["REQ","s1",{"kinds":[1]}]"#).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    client.send(r#"["CLOSE","s1"]"#).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The seam runs the REQ's prefix on this task, so the subscription and its read are
+    // registered before the read is spawned.
+    let reading = tokio::spawn(
+        nostream_relay::handlers::subscribe::begin(
+            SubscribeMessage {
+                subscription_id: "s1".to_owned(),
+                filters: filters.clone(),
+            },
+            &context,
+        )
+        .expect("the REQ registers its subscription"),
+    );
+
+    // The read reaches the gate before the CLOSE, which is the window the old timer stood in
+    // for.
+    for _ in 0..100 {
+        if fixture.events.reads() == 1 {
+            break;
+        }
+
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(fixture.events.reads(), 1, "the read reached the gate");
+    assert!(connection.read_in_flight("s1"), "the read is in flight");
+
+    // The connection loop runs a message's prefix on its own task and spawns anything left.
+    // Here that is this task, so a synchronous CLOSE aborts before the assertion below.
+    if let Some(handler) = nostream_relay::handlers::begin(
+        ClientMessage::Unsubscribe(UnsubscribeMessage {
+            subscription_id: "s1".to_owned(),
+        }),
+        &context,
+    ) {
+        tokio::spawn(handler);
+    }
+
+    // A delayed CLOSE dispatch leaves the read registered here; the abort precedes the release
+    // below.
+    assert!(
+        !connection.read_in_flight("s1"),
+        "the abort precedes the release of the read"
+    );
+
+    gate.add_permits(1);
+    reading
+        .await
+        .expect("the read finishes once the gate is released");
 
     // Nothing was emitted for the aborted read: no EVENT and no EOSE.
-    assert!(client.next_message().await.is_none());
+    assert!(
+        frames.try_recv().is_err(),
+        "a closed subscription streams nothing"
+    );
 
     // The subscription is gone, so a fresh REQ under the same id is not a duplicate.
-    gate.add_permits(4);
-    client.send(r#"["REQ","s1",{"kinds":[1]}]"#).await;
-    let frames = client.read_until_eose().await;
+    let second = nostream_relay::handlers::subscribe::begin(
+        SubscribeMessage {
+            subscription_id: "s1".to_owned(),
+            filters,
+        },
+        &context,
+    )
+    .expect("the REQ after the CLOSE registers a fresh subscription");
+    gate.add_permits(1);
+    second.await;
 
-    assert_eq!(frames.len(), 2, "{frames:?}");
-    assert_eq!(frames[1], r#"["EOSE","s1"]"#);
+    let mut sent = Vec::new();
+    while let Ok(frame) = frames.try_recv() {
+        sent.push(frame);
+    }
+
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(
+        sent[0].starts_with(r#"["EVENT","s1","#),
+        "the fresh REQ streams its stored event: {sent:?}"
+    );
+    assert_eq!(sent[1], r#"["EOSE","s1"]"#);
 }
 
 /// A `CLOSE` must not be handled ahead of the `REQ` it closes.
@@ -1744,7 +1856,7 @@ async fn an_invite_request_mints_one_kind_28935_event_before_eose() {
 async fn a_close_during_the_invite_mint_leaves_the_event_but_not_the_read() {
     // The `CLOSE` is a direct handler call: `unsubscribe::handle` is synchronous, so in this
     // task the abort is a program-order predecessor of the gate release. A `CLOSE` over a
-    // socket is covered by `a_close_aborts_an_in_flight_read_without_a_frame` and `wire_parity`;
+    // socket is covered by `a_close_leaves_the_other_subscriptions_untouched` and `wire_parity`;
     // after #978, `CLOSE` is a prefix running on the connection loop, so a wire test's timer
     // could only say whether 50 ms was long enough, never whether the prefix ran.
     let mut settings = settings();
@@ -1816,8 +1928,11 @@ async fn a_close_during_the_invite_mint_leaves_the_event_but_not_the_read() {
     );
 
     // Nothing between the abort above and the release below suspends, so a read still
-    // registered here means the `unsubscribe::handle` call was dropped or moved behind this
-    // assertion; whether the cancellation reaches the read is what the frames below decide.
+    // registered here means either the `unsubscribe::handle` call was dropped or moved behind
+    // this assertion, or `abort_read` returned without removing the entry. The frames below
+    // decide whether the stored read streams; they cannot tell a cancellation that reached the
+    // read from the watch closing when the aborted entry's sender drops, which `fetch_and_send`
+    // also treats as cancelled.
     assert!(
         !connection.read_in_flight("invite"),
         "the abort precedes the release of the mint"
@@ -2012,16 +2127,83 @@ async fn a_count_repository_failure_is_generic() {
 
 #[tokio::test]
 async fn a_restricted_count_needs_a_scoped_authors_filter() {
-    let mut settings = settings();
-    settings.nip42 = Some(nip42_settings());
-    let server = start(Fixture::new(settings)).await;
-    let (mut client, _challenge) = server.connect().await;
+    let mut restricted_settings = settings();
+    restricted_settings.nip42 = Some(nip42_settings());
+    let server = start(Fixture::new(restricted_settings)).await;
+    let pubkey = nostream_core::crypto::public_key(&CLIENT_SECRET).expect("client pubkey");
+    let stranger = "f".repeat(64);
 
-    client.send(r#"["COUNT","c1",{"kinds":[4]}]"#).await;
+    // Unauthenticated: a restricted kind is CLOSED, while a filter that targets no
+    // restricted kind is counted.
+    let (mut anonymous, _challenge) = server.connect().await;
+    anonymous.send(r#"["COUNT","c1",{"kinds":[4]}]"#).await;
+    assert_eq!(
+        anonymous.expect_frame().await,
+        r#"["CLOSED","c1","auth-required: authentication is required to count these event kinds"]"#
+    );
+    anonymous.send(r#"["COUNT","c2",{"kinds":[1]}]"#).await;
+    assert_eq!(
+        anonymous.expect_frame().await,
+        r#"["COUNT","c2",{"count":0}]"#
+    );
+    anonymous.send(r#"["COUNT","c3",{}]"#).await;
+    assert_eq!(
+        anonymous.expect_frame().await,
+        r#"["COUNT","c3",{"count":0}]"#
+    );
 
+    // Authenticated as `pubkey`: an unscoped restricted count and one scoped to another
+    // pubkey are CLOSED; scoping to #p or authors that names the client counts.
+    let (mut client, challenge) = server.connect().await;
+    let auth = auth_event(&challenge, NOW_SECS);
+    client
+        .send(&format!(
+            r#"["AUTH",{}]"#,
+            serde_json::to_string(&auth).expect("json")
+        ))
+        .await;
     assert_eq!(
         client.expect_frame().await,
-        r#"["CLOSED","c1","auth-required: authentication is required to count these event kinds"]"#
+        format!(r#"["OK","{}",true,""]"#, auth.id)
+    );
+
+    client.send(r#"["COUNT","c4",{"kinds":[4]}]"#).await;
+    assert_eq!(
+        client.expect_frame().await,
+        r#"["CLOSED","c4","auth-required: authentication is required to count these event kinds"]"#
+    );
+
+    client
+        .send(&format!(
+            r##"["COUNT","c5",{{"kinds":[1059],"#p":["{stranger}"]}}]"##
+        ))
+        .await;
+    assert_eq!(
+        client.expect_frame().await,
+        r#"["CLOSED","c5","auth-required: authentication is required to count these event kinds"]"#
+    );
+
+    client
+        .send(&format!(
+            r##"["COUNT","c6",{{"kinds":[1059],"#p":["{pubkey}"]}}]"##
+        ))
+        .await;
+    assert_eq!(client.expect_frame().await, r#"["COUNT","c6",{"count":0}]"#);
+
+    client
+        .send(&format!(
+            r#"["COUNT","c7",{{"kinds":[4],"authors":["{pubkey}"]}}]"#
+        ))
+        .await;
+    assert_eq!(client.expect_frame().await, r#"["COUNT","c7",{"count":0}]"#);
+
+    // With restricted reads disabled, the same unauthenticated count is answered.
+    let server = start(Fixture::new(settings())).await;
+    let (mut unrestricted, _challenge) = server.connect().await;
+    unrestricted.send(r#"["COUNT","c8",{"kinds":[4]}]"#).await;
+    assert_eq!(
+        unrestricted.expect_frame().await,
+        r#"["COUNT","c8",{"count":0}]"#
     );
 }
 
@@ -2029,16 +2211,23 @@ async fn a_restricted_count_needs_a_scoped_authors_filter() {
 // AUTH (R13)
 // ---------------------------------------------------------------------------------------
 
+/// A kind-22242 event for `secret` answering `challenge` at `relay`.
+fn auth_event_at(secret: &[u8; 32], challenge: &str, relay: &str, created_at: i64) -> Event {
+    signed_event(
+        secret,
+        22_242,
+        vec![vec!["relay", relay], vec!["challenge", challenge]],
+        "",
+        created_at,
+    )
+}
+
 /// A kind-22242 event answering `challenge` for the relay URL.
 fn auth_event(challenge: &str, created_at: i64) -> Event {
-    signed_event(
+    auth_event_at(
         &CLIENT_SECRET,
-        22_242,
-        vec![
-            vec!["relay", "wss://relay.example.com"],
-            vec!["challenge", challenge],
-        ],
-        "",
+        challenge,
+        "wss://relay.example.com",
         created_at,
     )
 }
@@ -2099,7 +2288,7 @@ async fn auth_outcomes_are_the_captures_seven() {
         )
     );
 
-    // 4. created_at too far from the clock
+    // 4. created_at too far from the clock, in either direction
     let stale = auth_event(&challenge, NOW_SECS - 601);
     client
         .send(&format!(
@@ -2112,6 +2301,21 @@ async fn auth_outcomes_are_the_captures_seven() {
         format!(
             r#"["OK","{}",false,"invalid: created_at is too far from the current time"]"#,
             stale.id
+        )
+    );
+
+    let future = auth_event(&challenge, NOW_SECS + 601);
+    client
+        .send(&format!(
+            r#"["AUTH",{}]"#,
+            serde_json::to_string(&future).expect("json")
+        ))
+        .await;
+    assert_eq!(
+        client.expect_frame().await,
+        format!(
+            r#"["OK","{}",false,"invalid: created_at is too far from the current time"]"#,
+            future.id
         )
     );
 
@@ -2131,32 +2335,62 @@ async fn auth_outcomes_are_the_captures_seven() {
         )
     );
 
-    // 6. relay url does not match
-    let wrong_relay = signed_event(
+    // 6. relay url does not match, and an unparseable relay tag cannot match either
+    for wrong_relay in [
+        auth_event_at(
+            &CLIENT_SECRET,
+            &challenge,
+            "wss://elsewhere.example",
+            NOW_SECS,
+        ),
+        auth_event_at(&CLIENT_SECRET, &challenge, "not-a-url", NOW_SECS),
+    ] {
+        client
+            .send(&format!(
+                r#"["AUTH",{}]"#,
+                serde_json::to_string(&wrong_relay).expect("json")
+            ))
+            .await;
+        assert_eq!(
+            client.expect_frame().await,
+            format!(
+                r#"["OK","{}",false,"invalid: relay url does not match"]"#,
+                wrong_relay.id
+            )
+        );
+    }
+
+    // 7. accepted at the exact 10-minute boundary and with a different path on the same
+    // domain, then accepted and replayed
+    let boundary = auth_event(&challenge, NOW_SECS - 600);
+    client
+        .send(&format!(
+            r#"["AUTH",{}]"#,
+            serde_json::to_string(&boundary).expect("json")
+        ))
+        .await;
+    assert_eq!(
+        client.expect_frame().await,
+        format!(r#"["OK","{}",true,""]"#, boundary.id)
+    );
+
+    let same_host_path = auth_event_at(
         &CLIENT_SECRET,
-        22_242,
-        vec![
-            vec!["relay", "wss://elsewhere.example"],
-            vec!["challenge", &challenge],
-        ],
-        "",
+        &challenge,
+        "wss://relay.example.com/v1",
         NOW_SECS,
     );
     client
         .send(&format!(
             r#"["AUTH",{}]"#,
-            serde_json::to_string(&wrong_relay).expect("json")
+            serde_json::to_string(&same_host_path).expect("json")
         ))
         .await;
     assert_eq!(
         client.expect_frame().await,
-        format!(
-            r#"["OK","{}",false,"invalid: relay url does not match"]"#,
-            wrong_relay.id
-        )
+        format!(r#"["OK","{}",true,""]"#, same_host_path.id)
     );
 
-    // 7. accepted, then replayed
     let good = auth_event(&challenge, NOW_SECS);
     client
         .send(&format!(
@@ -2198,8 +2432,15 @@ async fn the_challenge_is_never_rotated_by_auth() {
         .await;
     assert!(client.expect_frame().await.ends_with(r#"true,""]"#));
 
-    // A second AUTH for another pubkey still uses the first challenge.
-    let second = auth_event(&challenge, NOW_SECS);
+    // A second, distinct AUTH from another key, signed over the challenge the socket was
+    // given, still authenticates: AUTH never rotates the connection's challenge.
+    let other_secret = [9u8; 32];
+    let second = auth_event_at(
+        &other_secret,
+        &challenge,
+        "wss://relay.example.com",
+        NOW_SECS,
+    );
     client
         .send(&format!(
             r#"["AUTH",{}]"#,
@@ -2207,11 +2448,9 @@ async fn the_challenge_is_never_rotated_by_auth() {
         ))
         .await;
 
-    assert!(
-        client
-            .expect_frame()
-            .await
-            .contains("auth event already used")
+    assert_eq!(
+        client.expect_frame().await,
+        format!(r#"["OK","{}",true,""]"#, second.id)
     );
 }
 

@@ -1,6 +1,123 @@
 //! The storage error type.
 
+use std::fmt;
+use std::path::Path;
+
 use thiserror::Error;
+
+/// Formats a path with control, line-separator, and bidi override characters escaped.
+///
+/// On Unix the path is walked as bytes, so invalid UTF-8 is escaped as `\xNN` instead of
+/// collapsing to `U+FFFD`: two distinct directories must never render alike in a refusal.
+#[derive(Debug, Clone, Copy)]
+pub struct EscapedPath<'a>(pub &'a Path);
+
+fn needs_escape(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn write_escaped_char(formatter: &mut fmt::Formatter<'_>, ch: char) -> fmt::Result {
+    // A literal backslash is doubled, so an escaped byte (`\xff`) can never be read as the
+    // four characters a directory could really be named `\xff`: the two must not collide.
+    if ch == '\\' {
+        formatter.write_str("\\\\")
+    } else if needs_escape(ch) {
+        write!(formatter, "{}", ch.escape_default())
+    } else {
+        write!(formatter, "{ch}")
+    }
+}
+
+impl fmt::Display for EscapedPath<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+
+            for chunk in self.0.as_os_str().as_bytes().utf8_chunks() {
+                for ch in chunk.valid().chars() {
+                    write_escaped_char(formatter, ch)?;
+                }
+                for byte in chunk.invalid() {
+                    write!(formatter, "\\x{byte:02x}")?;
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            for ch in self.0.to_string_lossy().chars() {
+                write_escaped_char(formatter, ch)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Formats operator-supplied text with control, line-separator, and bidi override characters
+/// escaped.
+///
+/// The `str` sibling of [`EscapedPath`], for text that is not a path — a settings value or a
+/// finding line — so a newline in it cannot forge extra lines on the stream it is written to.
+#[derive(Debug, Clone, Copy)]
+pub struct EscapedStr<'a>(pub &'a str);
+
+impl fmt::Display for EscapedStr<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for ch in self.0.chars() {
+            write_escaped_char(formatter, ch)?;
+        }
+        Ok(())
+    }
+}
+
+/// Why an existing LMDB store directory was refused before opening.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreDirectoryIssue {
+    /// The store directory path itself is a symbolic link rather than a real directory.
+    Symlink,
+    /// The store directory path exists but is not a directory.
+    NotADirectory,
+    /// The store directory is owned by a different user than the running process.
+    WrongOwner { owner: u32, caller: u32 },
+    /// The store directory's mode admits group or other access (`mode & 0o077 != 0`).
+    GroupOrOtherAccess { mode: u32 },
+}
+
+impl fmt::Display for StoreDirectoryIssue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Symlink => write!(
+                formatter,
+                "is a symlink: the store directory must be a real directory"
+            ),
+            Self::NotADirectory => write!(
+                formatter,
+                "is not a directory: the store directory must be a directory"
+            ),
+            Self::WrongOwner { owner, caller } => write!(
+                formatter,
+                "is owned by uid {owner}, not by the running user (uid {caller}): the store \
+                 directory must be owned by this user"
+            ),
+            Self::GroupOrOtherAccess { mode } => write!(
+                formatter,
+                "has mode {mode:04o}: the store directory must admit no group or other access \
+                 (0700)"
+            ),
+        }
+    }
+}
 
 /// Errors raised by `nostream-storage`.
 #[derive(Debug, Error)]
@@ -53,16 +170,37 @@ pub enum StorageError {
     #[error("lmdb operation failed: {0}")]
     Lmdb(#[from] heed::Error),
 
-    /// A named database a caller required is absent from the environment. The migration
-    /// tool's verify opens a store it did not create, so a missing database is an error rather
-    /// than a new one.
+    /// An existing LMDB store predates one or more named databases this build creates.
+    ///
+    /// `open_existing` is read-only and never creates missing databases. A writable open with
+    /// the current version creates them in one transaction, so this refusal names both the
+    /// absent databases and that prerequisite rather than turning verification into a write.
+    /// The prerequisite is an initialization-only open through `LmdbBackend::open` with the
+    /// relay stopped, not daemon startup: `nostreamd` writes `relay.restarted` into the
+    /// manifest-covered `notification_outbox` before serving, and its `--data-dir` does not
+    /// select LMDB.
     #[cfg(feature = "lmdb")]
-    #[error("the store has no {name} database")]
-    MissingDatabase { name: &'static str },
+    #[error(
+        "{}: the store is from an older version and is missing named databases this build \
+         requires ({}). Verification is read-only and never creates databases. Upgrade \
+         prerequisite: open the store once with a writable build of the current version via \
+         `LmdbBackend::open` (an initialization-only writable open with the relay stopped, not \
+         `--verify` and not `nostreamd`: its startup enqueues `relay.restarted` into the \
+         manifest-covered `notification_outbox`) to create them, then re-run verification",
+        EscapedPath(path),
+        missing
+    )]
+    OutdatedStore {
+        path: std::path::PathBuf,
+        missing: String,
+    },
 
     /// An LMDB environment could not be opened at the requested path.
     #[cfg(feature = "lmdb")]
-    #[error("failed to open the lmdb environment at {path}: {source}")]
+    #[error(
+        "failed to open the lmdb environment at {}: {source}",
+        EscapedPath(path)
+    )]
     OpenLmdb {
         path: std::path::PathBuf,
         #[source]
@@ -106,8 +244,24 @@ pub enum StorageError {
     },
 
     /// The environment's data directory could not be created.
-    #[error("failed to create {path}: {source}")]
+    #[error("failed to create {}: {source}", EscapedPath(path))]
     CreateDirectory {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The store directory failed verification before opening.
+    #[error("{}: {issue}", EscapedPath(path))]
+    InsecureStoreDirectory {
+        path: std::path::PathBuf,
+        issue: StoreDirectoryIssue,
+    },
+
+    /// The process's effective user id could not be read or parsed.
+    #[cfg(feature = "lmdb")]
+    #[error("failed to read effective uid from {}: {source}", EscapedPath(path))]
+    EffectiveUid {
         path: std::path::PathBuf,
         #[source]
         source: std::io::Error,
@@ -176,6 +330,26 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn an_outdated_store_names_the_missing_databases_and_upgrade_prerequisite() {
+        let error = StorageError::OutdatedStore {
+            path: std::path::PathBuf::from("/var/lib/nostream/lmdb"),
+            missing: "peering_payments, peering_payments_by_status_period_end".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "/var/lib/nostream/lmdb: the store is from an older version and is missing named \
+             databases this build requires (peering_payments, \
+             peering_payments_by_status_period_end). Verification is read-only and never creates \
+             databases. Upgrade prerequisite: open the store once with a writable build of the \
+             current version via `LmdbBackend::open` (an initialization-only writable open with \
+             the relay stopped, not `--verify` and not `nostreamd`: its startup enqueues \
+             `relay.restarted` into the manifest-covered `notification_outbox`) to create them, \
+             then re-run verification"
+        );
+    }
+
     #[test]
     fn a_partial_delete_names_the_rows_it_deleted() {
         // `nostream clean-db` prints this string as its one bare line at exit 1 (via
@@ -192,6 +366,186 @@ mod tests {
             error.to_string(),
             "4000 events were deleted before the failure: events.value holds a value the row type \
              cannot represent: expected value"
+        );
+    }
+
+    #[test]
+    fn an_insecure_store_directory_names_the_path_and_reason() {
+        let path = std::path::PathBuf::from("/var/lib/nostream/lmdb");
+
+        let mode_error = StorageError::InsecureStoreDirectory {
+            path: path.clone(),
+            issue: StoreDirectoryIssue::GroupOrOtherAccess { mode: 0o755 },
+        };
+        assert_eq!(
+            mode_error.to_string(),
+            "/var/lib/nostream/lmdb: has mode 0755: the store directory must admit no group or \
+             other access (0700)"
+        );
+
+        let setgid_mode_error = StorageError::InsecureStoreDirectory {
+            path: path.clone(),
+            issue: StoreDirectoryIssue::GroupOrOtherAccess { mode: 0o2755 },
+        };
+        assert!(setgid_mode_error.to_string().contains("has mode 2755"));
+
+        let symlink_error = StorageError::InsecureStoreDirectory {
+            path: path.clone(),
+            issue: StoreDirectoryIssue::Symlink,
+        };
+        assert!(symlink_error.to_string().contains("is a symlink"));
+
+        let non_dir_error = StorageError::InsecureStoreDirectory {
+            path: path.clone(),
+            issue: StoreDirectoryIssue::NotADirectory,
+        };
+        assert!(non_dir_error.to_string().contains("is not a directory"));
+
+        let owner_error = StorageError::InsecureStoreDirectory {
+            path,
+            issue: StoreDirectoryIssue::WrongOwner {
+                owner: 1000,
+                caller: 0,
+            },
+        };
+        assert!(
+            owner_error
+                .to_string()
+                .contains("is owned by uid 1000, not by the running user (uid 0)")
+        );
+
+        let control_path =
+            std::path::PathBuf::from("/tmp/store\nnostreamd: ready\r\x1b[31m\u{2028}\u{202e}/lmdb");
+        let control_error = StorageError::InsecureStoreDirectory {
+            path: control_path.clone(),
+            issue: StoreDirectoryIssue::GroupOrOtherAccess { mode: 0o755 },
+        };
+        let rendered = control_error.to_string();
+        assert_eq!(
+            rendered.lines().count(),
+            1,
+            "control characters in paths must not forge extra lines: {rendered:?}"
+        );
+        assert!(
+            !rendered.chars().any(needs_escape),
+            "no raw control, line-separator, or bidi characters may reach terminal output: \
+             {rendered:?}"
+        );
+        assert!(
+            rendered.contains(r"/tmp/store\nnostreamd: ready\r\u{1b}[31m\u{2028}\u{202e}/lmdb")
+        );
+        assert!(
+            matches!(
+                control_error,
+                StorageError::InsecureStoreDirectory { ref path, .. } if path == &control_path
+            ),
+            "typed error retains the original PathBuf"
+        );
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn open_lmdb_error_escapes_control_and_bidi_characters_in_path() {
+        let normal = StorageError::OpenLmdb {
+            path: std::path::PathBuf::from("/var/lib/nostream/lmdb"),
+            source: heed::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "not found",
+            )),
+        };
+        assert_eq!(
+            normal.to_string(),
+            "failed to open the lmdb environment at /var/lib/nostream/lmdb: not found"
+        );
+
+        let control = StorageError::OpenLmdb {
+            path: std::path::PathBuf::from("/tmp/store\nforged\u{202e}/lmdb"),
+            source: heed::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            )),
+        };
+        let rendered = control.to_string();
+        assert_eq!(rendered.lines().count(), 1, "{rendered:?}");
+        assert!(!rendered.chars().any(needs_escape), "{rendered:?}");
+        assert!(rendered.contains(r"/tmp/store\nforged\u{202e}/lmdb"));
+
+        let uid_error = StorageError::EffectiveUid {
+            path: std::path::PathBuf::from("/proc/self/status"),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        };
+        assert_eq!(
+            uid_error.to_string(),
+            "failed to read effective uid from /proc/self/status: denied"
+        );
+
+        let create_error = StorageError::CreateDirectory {
+            path: std::path::PathBuf::from("/tmp/store\nforged\u{202e}/lmdb"),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        };
+        let create_rendered = create_error.to_string();
+        assert_eq!(create_rendered.lines().count(), 1, "{create_rendered:?}");
+        assert!(
+            !create_rendered.chars().any(needs_escape),
+            "{create_rendered:?}"
+        );
+        assert!(create_rendered.contains(r"/tmp/store\nforged\u{202e}/lmdb"));
+    }
+
+    #[test]
+    fn escaped_str_escapes_control_and_bidi_characters() {
+        let plain = "eventStore.backend=lmdb would serve postgres";
+        assert_eq!(
+            EscapedStr(plain).to_string(),
+            plain,
+            "printable ASCII without a quote or backslash is identity"
+        );
+
+        let newline = "lmdb\nnostreamd: settings valid: 0 issues";
+        let rendered = EscapedStr(newline).to_string();
+        assert_eq!(rendered.lines().count(), 1, "{rendered:?}");
+        assert!(!rendered.chars().any(needs_escape), "{rendered:?}");
+        assert!(
+            rendered.contains(r"lmdb\nnostreamd: settings valid: 0 issues"),
+            "{rendered:?}"
+        );
+
+        assert_eq!(EscapedStr(r"a\b").to_string(), r"a\\b");
+
+        let bidi = EscapedStr("\u{202e}lmdb").to_string();
+        assert!(!bidi.chars().any(needs_escape), "{bidi:?}");
+        assert!(bidi.starts_with('\\'), "{bidi:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escaped_path_keeps_two_invalid_byte_paths_distinct() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let one = EscapedPath(Path::new(OsStr::from_bytes(b"/tmp/store\xff/lmdb")));
+        let other = EscapedPath(Path::new(OsStr::from_bytes(b"/tmp/store\xfe/lmdb")));
+
+        assert_eq!(one.to_string(), r"/tmp/store\xff/lmdb");
+        assert_eq!(other.to_string(), r"/tmp/store\xfe/lmdb");
+        assert_ne!(
+            one.to_string(),
+            other.to_string(),
+            "lossy rendering would make two distinct directories indistinguishable"
+        );
+        assert!(
+            !one.to_string().chars().any(char::is_control),
+            "an invalid byte must not reach the terminal raw"
+        );
+
+        // A directory really named with the four characters `\xff` must not render as the
+        // escaped byte: a literal backslash is doubled, so the two readings stay apart.
+        let literal = EscapedPath(Path::new(r"/tmp/store\xff/lmdb"));
+        assert_eq!(literal.to_string(), r"/tmp/store\\xff/lmdb");
+        assert_ne!(
+            literal.to_string(),
+            one.to_string(),
+            "an escaped byte and the characters spelling it must differ"
         );
     }
 }

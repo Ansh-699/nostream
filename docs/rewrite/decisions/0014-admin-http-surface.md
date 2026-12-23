@@ -81,9 +81,10 @@ route.
 
 ### D4 — `/moderation/stats` returns the full shape with empty aggregates
 
-`topPublishingPubkeys: []`, `topClientIps: []` and `rateLimitHits: {pubkeys: [], ips: []}`,
-with the query validation and its `400` message intact (`windowHours` in `[1, 720]`, default
-168; `limit` default 20). The capture aggregates over Postgres and Redis
+`aggregatesAvailable: false`, `topPublishingPubkeys: []`, `topClientIps: []` and
+`rateLimitHits: {pubkeys: [], ips: []}`, with the query validation and its `400` message intact
+(`windowHours` in `[1, 720]`, default 168; `limit` default 20), so the console renders an
+unmeasured notice instead of empty-window counts. The capture aggregates over Postgres and Redis
 (`src/utils/admin-moderation-stats.ts:52-80`); `EventRepository` has `count_by_filters` and no
 grouped aggregation, and there is no hit counter. Adding either belongs with the store's
 query surface, not with a route.
@@ -147,10 +148,9 @@ The capture's `createSettings()`/`loadMergedSettings()` re-reads the files on ev
 correct after a `PATCH` with no shared mutable cache to invalidate. Writes go through the new
 `nostream_config::store` module — save-with-backup, list, restore, the defaults filter and the
 settings-audit append — which is the only place in the tree that writes a settings file.
-Applying a hot reload to a running subsystem from a PATCH is out of scope: the relay has no
-reload seam, and the `reload` class the console prints (`restart-required` for `workers.`,
-`payments`, `network.`, else `hot-reload`, Value 15) is reported faithfully rather than acted
-on.
+Applying a hot reload to a running subsystem from a PATCH is out of scope: the relay reads
+settings only at start and has no reload seam, so the `reload` class the console and write
+routes report is `restart-required` for every path until runtime reload is implemented.
 
 ### D9 — The admin audit log is its own JSONL file
 
@@ -232,7 +232,7 @@ live rather than a dead branch.
 The first cut kept a private `HashMap<key, VecDeque<instant>>` in `AdminState`. It was wrong in
 three ways the shared type cannot be: it recorded refused hits (EWMA stores the new rate before
 the verdict, the sliding window records only allowed ones), it never evicted a key (the shared
-store caps at `MAX_STORE_KEYS` = 65,536 and sweeps on admit), and it hard-coded one strategy while
+store caps its keys and sweeps on admit), and it hard-coded one strategy while
 the capture selects one from settings. **The lesson is the shared type**: the two strategies
 exist behind one trait, and what confines the rule is the concrete `RateLimiter` that
 `from_settings` builds — the trait alone admits any implementor (the test double implements it),
@@ -362,7 +362,7 @@ a schema change. Each name is `mcp.` plus the tool's own name: the tool name is 
 **One name per tool, not one `mcp.tool_call` with the tool in `detail`.** The console's trust page
 renders `entry.action` verbatim (`resources/admin/assets/admin-trust.js:93`), so the action column
 is the only place an operator reads *which* surface did what without opening the entry: a single
-`mcp.tool_call` would print the same words for four different operations and push the distinction
+`mcp.tool_call` would print the same words for every tool and push the distinction
 into a field the page does not show. The cost is one more line in this record; the alternative
 costs the column its meaning.
 

@@ -198,7 +198,7 @@ async fn patch_settings_answers_the_single_change() {
     assert_eq!(response.status, 200, "{}", response.text());
     assert_json(&response);
     assert_keys(&response, &["ok", "path", "value", "reload"]);
-    assert_eq!(response.json()["reload"], "hot-reload");
+    assert_eq!(response.json()["reload"], "restart-required");
 }
 
 #[tokio::test]
@@ -406,6 +406,7 @@ async fn get_moderation_stats_answers_the_summary() {
         &[
             "windowHours",
             "since",
+            "aggregatesAvailable",
             "topPublishingPubkeys",
             "topClientIps",
             "rateLimitHits",

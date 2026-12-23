@@ -1,5 +1,5 @@
-//! The nine repository traits and the rows they move. Mirrors `src/@types/repositories.ts`
-//! and the `src/@types/*` domain types at the capture commit.
+//! The repository traits and the rows they move: the nine `src/@types/repositories.ts`
+//! traits at the capture commit plus the v4 peering seller-ledger payment repository.
 //!
 //! Every method is declared here and implemented in `crate::records` (constructors, enum
 //! spellings, conversions) or `crate::postgres` (the backend), so the method count is
@@ -251,6 +251,18 @@ pub enum InvoiceStatus {
     Expired,
 }
 
+/// `invoices.purpose` (`src/@types/invoice.ts` `InvoicePurpose`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum InvoicePurpose {
+    #[default]
+    Admission,
+    Subscription,
+    Peering,
+}
+
 /// One payment invoice row (`src/@types/invoice.ts` `Invoice`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Invoice {
@@ -261,12 +273,67 @@ pub struct Invoice {
     pub amount_paid: Option<i64>,
     pub unit: InvoiceUnit,
     pub status: InvoiceStatus,
+    /// `invoices.purpose`, defaulting to `admission` for rows written before the column
+    /// existed (the LMDB JSON and the migration's canonical bytes carry no `purpose`).
+    #[serde(default)]
+    pub purpose: InvoicePurpose,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term_amount_msats: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term_period_seconds: Option<i32>,
     pub description: String,
     pub confirmed_at: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub verify_url: Option<String>,
+}
+
+/// `peering_payments.direction` (`src/@types/peering.ts` `PeeringPaymentDirection`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PeeringPaymentDirection {
+    Sell,
+    Buy,
+}
+
+/// `peering_payments.status` (`src/@types/peering.ts` `PeeringPaymentStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeeringPaymentStatus {
+    Unpaid,
+    Invoiced,
+    Active,
+    RenewalPending,
+    Lapsed,
+}
+
+/// One peering seller-ledger row (`src/@types/peering.ts` `PeeringPayment`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PeeringPayment {
+    pub peer_pubkey: Pubkey,
+    pub direction: PeeringPaymentDirection,
+    pub status: PeeringPaymentStatus,
+    pub current_invoice_id: Option<String>,
+    pub renewal_invoice_id: Option<String>,
+    pub period_start: Option<DateTime<Utc>>,
+    pub period_end: Option<DateTime<Utc>>,
+    pub term_amount_msats: Option<i64>,
+    pub term_period_seconds: Option<i32>,
+    pub last_settled_invoice_id: Option<String>,
+    pub last_settled_at: Option<DateTime<Utc>>,
+    pub last_checked_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// The last row a page of peering payments ended on. Pages are ordered by
+/// `(period_end, peer_pubkey)` and the next one starts strictly after this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeeringPaymentCursor {
+    pub period_end: DateTime<Utc>,
+    pub peer_pubkey: Pubkey,
 }
 
 /// One NIP-05 verification row (`src/@types/nip05.ts` `Nip05Verification`).
@@ -664,11 +731,11 @@ pub trait EventRepository: Send + Sync {
 
     /// Loads one row by exact id **without the NIP-56 gate**, deleted or not, hidden or not.
     ///
-    /// The gate has always been a *read's*: `find_by_filters` drops a row an actionable report
-    /// names (`lmdb/events.rs`'s `reported`), which is what a REQ must not see. A delete is not a
-    /// read of that kind — it must be able to delete what a moderator just hid — so this one
-    /// exact-id lookup skips the gate, and **only the delete path may call it**. Every reader
-    /// that answers a client keeps the gated path.
+    /// **Only MCP `delete_event` and the membership publisher's stored-list comparison may
+    /// call this method** (ADRs 0017 and 0031). A delete must reach even a row a moderator
+    /// just hid and return its state after the delete. The publisher compares the relay's own
+    /// kind-13534 row against the member list it derived. Client event queries must use the
+    /// gated [`find_by_filters`](Self::find_by_filters) path.
     fn find_stored<'a>(&'a self, id: &'a EventId) -> StorageFuture<'a, Option<EventRecord>>;
 
     /// The row that holds `(author, kind)`'s replaceable slot as `(created_at, event_id)`.
@@ -838,6 +905,55 @@ pub trait InvoiceRepository: Send + Sync {
     ) -> StorageFuture<'a, Vec<Invoice>>;
 }
 
+/// Peering seller-ledger storage (`src/@types/repositories.ts`
+/// `IPeeringPaymentRepository`).
+///
+/// The seller-side reads address the `sell` direction, matching the capture repository. A
+/// caller that needs to lock and update one relationship in the same transaction calls
+/// `lock_by_peer` and `save` through a `PostgresTransaction`.
+pub trait PeeringPaymentRepository: Send + Sync {
+    /// Loads the seller-side payment row for one peer.
+    fn find_by_peer<'a>(&'a self, pubkey: &'a Pubkey) -> StorageFuture<'a, Option<PeeringPayment>>;
+
+    /// Inserts an unpaid sell row when one does not exist, returning nothing.
+    ///
+    /// The following `lock_by_peer` can then always find the row; an existing row is left
+    /// unchanged, so repeated calls are idempotent.
+    fn ensure_row<'a>(&'a self, pubkey: &'a Pubkey) -> StorageFuture<'a, ()>;
+
+    /// Loads the seller-side payment row for one peer and locks it `FOR UPDATE`.
+    ///
+    /// Must run inside a transaction for the lock to outlive the read. Backends without a
+    /// transaction spanning calls, such as LMDB, return [`StorageError::NotImplemented`].
+    fn lock_by_peer<'a>(&'a self, pubkey: &'a Pubkey) -> StorageFuture<'a, Option<PeeringPayment>>;
+
+    /// Saves the mutable billing state of one payment row, returning the row with the new
+    /// `updated_at`. Fails when no row matches `(peer_pubkey, direction)`; callers create the
+    /// row with [`ensure_row`](Self::ensure_row) first.
+    fn save<'a>(&'a self, payment: &'a PeeringPayment) -> StorageFuture<'a, PeeringPayment>;
+
+    /// Lists the seller-side payment rows, ordered by peer pubkey.
+    fn list<'a>(&'a self) -> StorageFuture<'a, Vec<PeeringPayment>>;
+
+    /// Active or renewal-pending relationships whose period ends by `before`, ordered by
+    /// `(period_end, peer_pubkey)`. Pass the last row of a page as `after` to continue.
+    fn find_due_for_renewal<'a>(
+        &'a self,
+        before: DateTime<Utc>,
+        limit: u64,
+        after: Option<PeeringPaymentCursor>,
+    ) -> StorageFuture<'a, Vec<PeeringPayment>>;
+
+    /// Active or renewal-pending relationships whose period has ended by `now`, ordered by
+    /// `(period_end, peer_pubkey)`. Pass the last row of a page as `after` to continue.
+    fn find_period_ended<'a>(
+        &'a self,
+        now: DateTime<Utc>,
+        limit: u64,
+        after: Option<PeeringPaymentCursor>,
+    ) -> StorageFuture<'a, Vec<PeeringPayment>>;
+}
+
 /// User and admission storage (`src/@types/repositories.ts` `IUserRepository`).
 pub trait UserRepository: Send + Sync {
     /// Loads one user by pubkey.
@@ -858,7 +974,8 @@ pub trait UserRepository: Send + Sync {
     /// ([`has_active_request_to_vanish`](EventRepository::has_active_request_to_vanish)) does not.
     fn is_vanished<'a>(&'a self, pubkey: &'a Pubkey) -> StorageFuture<'a, bool>;
 
-    /// Writes the vanished flag, returning the row count.
+    /// Sets the vanished flag for one user, returning one even when the flag already holds.
+    /// Repeating the same flag leaves the row and its users revision untouched.
     fn set_vanished<'a>(&'a self, pubkey: &'a Pubkey, vanished: bool) -> StorageFuture<'a, u64>;
 
     /// Admits a pubkey through the schema's `admit_user` function.
@@ -876,6 +993,13 @@ pub trait UserRepository: Send + Sync {
     ///
     /// Read from the write side, because the caller asks right after a membership write.
     fn find_admitted_pubkeys<'a>(&'a self, limit: u64) -> StorageFuture<'a, Vec<Pubkey>>;
+
+    /// A counter that advances whenever a user row changes, so a repeated reconcile tick
+    /// can tell that the admitted set is unchanged without scanning the `users` rows.
+    ///
+    /// Read from the write side. A concurrent writer can make a safe revision unavailable,
+    /// in which case the caller must scan without caching the result.
+    fn users_revision<'a>(&'a self) -> StorageFuture<'a, u64>;
 }
 
 /// NIP-05 verification storage (`src/@types/repositories.ts`

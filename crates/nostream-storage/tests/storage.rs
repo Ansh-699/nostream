@@ -51,9 +51,10 @@ async fn the_repository_traits_are_dyn_compatible() {
         EventRepository, EventRetentionOptions, InviteCode, InviteCodeRepository, Invoice,
         InvoiceRepository, InvoiceStatus, NewDeliveryLogEntry, NewReport, Nip05Verification,
         Nip05VerificationRepository, NotificationDeliveryLogRepository,
-        NotificationOutboxRepository, OutboxMessage, OutboxPayload, QueryStream,
-        ReconciliationItem, Report, ReportRepository, ScanCursor, StorageFuture, StreamedEvent,
-        User, UserPatch, UserRepository,
+        NotificationOutboxRepository, OutboxMessage, OutboxPayload, PeeringPayment,
+        PeeringPaymentCursor, PeeringPaymentRepository, QueryStream, ReconciliationItem, Report,
+        ReportRepository, ScanCursor, StorageFuture, StreamedEvent, User, UserPatch,
+        UserRepository,
     };
 
     struct Noop;
@@ -210,6 +211,52 @@ async fn the_repository_traits_are_dyn_compatible() {
         }
     }
 
+    impl PeeringPaymentRepository for Noop {
+        fn find_by_peer<'a>(
+            &'a self,
+            _pubkey: &'a Pubkey,
+        ) -> StorageFuture<'a, Option<PeeringPayment>> {
+            unsupported("noop::peering_payments::find_by_peer")
+        }
+
+        fn ensure_row<'a>(&'a self, _pubkey: &'a Pubkey) -> StorageFuture<'a, ()> {
+            unsupported("noop::peering_payments::ensure_row")
+        }
+
+        fn lock_by_peer<'a>(
+            &'a self,
+            _pubkey: &'a Pubkey,
+        ) -> StorageFuture<'a, Option<PeeringPayment>> {
+            unsupported("noop::peering_payments::lock_by_peer")
+        }
+
+        fn save<'a>(&'a self, _payment: &'a PeeringPayment) -> StorageFuture<'a, PeeringPayment> {
+            unsupported("noop::peering_payments::save")
+        }
+
+        fn list<'a>(&'a self) -> StorageFuture<'a, Vec<PeeringPayment>> {
+            unsupported("noop::peering_payments::list")
+        }
+
+        fn find_due_for_renewal<'a>(
+            &'a self,
+            _before: chrono::DateTime<chrono::Utc>,
+            _limit: u64,
+            _after: Option<PeeringPaymentCursor>,
+        ) -> StorageFuture<'a, Vec<PeeringPayment>> {
+            unsupported("noop::peering_payments::find_due_for_renewal")
+        }
+
+        fn find_period_ended<'a>(
+            &'a self,
+            _now: chrono::DateTime<chrono::Utc>,
+            _limit: u64,
+            _after: Option<PeeringPaymentCursor>,
+        ) -> StorageFuture<'a, Vec<PeeringPayment>> {
+            unsupported("noop::peering_payments::find_period_ended")
+        }
+    }
+
     impl UserRepository for Noop {
         fn find_by_pubkey<'a>(&'a self, _pubkey: &'a Pubkey) -> StorageFuture<'a, Option<User>> {
             unsupported("noop::users::find_by_pubkey")
@@ -249,6 +296,10 @@ async fn the_repository_traits_are_dyn_compatible() {
 
         fn find_admitted_pubkeys<'a>(&'a self, _limit: u64) -> StorageFuture<'a, Vec<Pubkey>> {
             unsupported("noop::users::find_admitted_pubkeys")
+        }
+
+        fn users_revision<'a>(&'a self) -> StorageFuture<'a, u64> {
+            unsupported("noop::users::users_revision")
         }
     }
 
@@ -459,19 +510,20 @@ async fn the_repository_traits_are_dyn_compatible() {
     let _: Arc<dyn DvmJobRepository> = noop.clone();
     let _: Arc<dyn ReportRepository> = noop.clone();
     let _: Arc<dyn NotificationDeliveryLogRepository> = noop.clone();
+    let _: Arc<dyn PeeringPaymentRepository> = noop.clone();
     let _: Arc<dyn NotificationOutboxRepository> = noop;
 }
 
-/// The real backend coerces into the same nine forms without a database. Separate from the
+/// The real backend coerces into the same ten forms without a database. Separate from the
 /// `Noop` check so the seam still compiles and is tested with the `postgres` feature off.
 #[cfg(feature = "postgres")]
 #[tokio::test]
-async fn the_postgres_backend_coerces_to_all_nine_trait_objects() {
+async fn the_postgres_backend_coerces_to_all_ten_trait_objects() {
     use nostream_storage::PostgresBackend;
     use nostream_storage::repositories::{
         DvmJobRepository, EventRepository, InviteCodeRepository, InvoiceRepository,
         Nip05VerificationRepository, NotificationDeliveryLogRepository,
-        NotificationOutboxRepository, ReportRepository, UserRepository,
+        NotificationOutboxRepository, PeeringPaymentRepository, ReportRepository, UserRepository,
     };
 
     let backend = PostgresBackend::connect_lazy("postgres://postgres:postgres@127.0.0.1/postgres")
@@ -485,17 +537,18 @@ async fn the_postgres_backend_coerces_to_all_nine_trait_objects() {
     let _: &dyn ReportRepository = &backend;
     let _: &dyn NotificationDeliveryLogRepository = &backend;
     let _: &dyn NotificationOutboxRepository = &backend;
+    let _: &dyn PeeringPaymentRepository = &backend;
 }
 
-/// The embedded backend coerces into the same nine forms, from a store it opens itself.
+/// The embedded backend coerces into the same ten forms, from a store it opens itself.
 #[cfg(feature = "lmdb")]
 #[tokio::test]
-async fn the_lmdb_backend_coerces_to_all_nine_trait_objects() {
+async fn the_lmdb_backend_coerces_to_all_ten_trait_objects() {
     use nostream_storage::LmdbBackend;
     use nostream_storage::repositories::{
         DvmJobRepository, EventRepository, InviteCodeRepository, InvoiceRepository,
         Nip05VerificationRepository, NotificationDeliveryLogRepository,
-        NotificationOutboxRepository, ReportRepository, UserRepository,
+        NotificationOutboxRepository, PeeringPaymentRepository, ReportRepository, UserRepository,
     };
 
     let directory = tempfile::tempdir().expect("tempdir");
@@ -516,4 +569,544 @@ async fn the_lmdb_backend_coerces_to_all_nine_trait_objects() {
     let _: &dyn ReportRepository = &backend;
     let _: &dyn NotificationDeliveryLogRepository = &backend;
     let _: &dyn NotificationOutboxRepository = &backend;
+    let _: &dyn PeeringPaymentRepository = &backend;
+}
+
+/// The opened repository bundle carries the peering payment ledger on a live backend.
+#[cfg(feature = "lmdb")]
+#[tokio::test]
+async fn the_opened_repositories_expose_the_peering_payment_ledger() {
+    use nostream_core::Pubkey;
+    use nostream_storage::repositories::PeeringPaymentStatus;
+    use nostream_storage::{LmdbBackend, Repositories};
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let backend = LmdbBackend::open(directory.path())
+        .await
+        .expect("the store opens");
+    let repositories = Repositories::over(backend);
+    let peer = Pubkey::from_byte_array([97; 32]);
+
+    repositories
+        .peering_payments
+        .ensure_row(&peer)
+        .await
+        .expect("ensure_row");
+    let row = repositories
+        .peering_payments
+        .find_by_peer(&peer)
+        .await
+        .expect("find_by_peer")
+        .expect("the ensured row is visible through Repositories");
+    assert_eq!(row.peer_pubkey, peer);
+    assert_eq!(row.status, PeeringPaymentStatus::Unpaid);
+}
+
+#[cfg(all(feature = "lmdb", unix))]
+#[tokio::test]
+async fn a_store_directory_that_admits_group_or_other_access_is_refused() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    use nostream_storage::{LmdbBackend, LmdbEnv, StorageError, StoreDirectoryIssue, backend};
+
+    let loose_root = tempfile::tempdir().expect("tempdir");
+    let loose_store = backend::store_dir(loose_root.path());
+    std::fs::create_dir(&loose_store).expect("create loose store dir");
+    std::fs::set_permissions(&loose_store, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod 0755");
+
+    let error = LmdbBackend::open(loose_root.path())
+        .await
+        .expect_err("0755 store directory must be refused by LmdbBackend::open");
+    assert!(
+        matches!(
+            error,
+            StorageError::InsecureStoreDirectory {
+                ref path,
+                issue: StoreDirectoryIssue::GroupOrOtherAccess { mode: 0o755 },
+            } if path == &loose_store
+        ),
+        "unexpected error: {error:?}"
+    );
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains(&loose_store.display().to_string()),
+        "error must name the store path: {rendered}"
+    );
+    assert!(
+        rendered.contains("0755"),
+        "error must name the directory mode: {rendered}"
+    );
+    assert!(
+        !backend::store_exists(loose_root.path()),
+        "refused open must not create data.mdb"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&loose_store)
+            .expect("loose store metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "refused open must not silently chmod the directory"
+    );
+
+    let env_error = LmdbEnv::open(&loose_store, 1 << 20)
+        .expect_err("0755 store directory must be refused by LmdbEnv::open");
+    assert!(
+        matches!(
+            env_error,
+            StorageError::InsecureStoreDirectory {
+                ref path,
+                issue: StoreDirectoryIssue::GroupOrOtherAccess { mode: 0o755 },
+            } if path == &loose_store
+        ),
+        "unexpected LmdbEnv::open error: {env_error:?}"
+    );
+
+    for bad_mode in [
+        0o750, 0o740, 0o720, 0o710, 0o705, 0o704, 0o702, 0o701, 0o777, 0o2755,
+    ] {
+        std::fs::set_permissions(&loose_store, std::fs::Permissions::from_mode(bad_mode))
+            .expect("chmod bad mode");
+        let actual_mode = std::fs::symlink_metadata(&loose_store)
+            .expect("store metadata")
+            .permissions()
+            .mode()
+            & 0o7777;
+        let error = LmdbEnv::open(&loose_store, 1 << 20)
+            .expect_err("any group or other permission bit must be refused");
+        assert!(
+            matches!(
+                error,
+                StorageError::InsecureStoreDirectory {
+                    ref path,
+                    issue: StoreDirectoryIssue::GroupOrOtherAccess { mode },
+                } if path == &loose_store && mode == actual_mode
+            ),
+            "unexpected error for mode {bad_mode:04o}: {error:?}"
+        );
+    }
+
+    // Copy only `data.mdb` (no `lock.mdb`) so refusal proves LMDB never recreated `lock.mdb`,
+    // and writable recovery afterwards proves heed never cached a `READ_ONLY` env (`BadOpenOptions`).
+    let seeded_root = tempfile::tempdir().expect("seeded tempdir");
+    let _seeded = LmdbBackend::open(seeded_root.path())
+        .await
+        .expect("seeded store opens");
+    let copied_root = tempfile::tempdir().expect("copied tempdir");
+    let copied_store = backend::store_dir(copied_root.path());
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&copied_store)
+        .expect("create copied store dir");
+    std::fs::copy(
+        backend::store_file(seeded_root.path()),
+        backend::store_file(copied_root.path()),
+    )
+    .expect("copy data.mdb only");
+    std::fs::set_permissions(&copied_store, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod copied store 0755");
+
+    let existing_error = LmdbBackend::open_existing(copied_root.path())
+        .await
+        .expect_err("0755 store directory must be refused by LmdbBackend::open_existing");
+    assert!(
+        matches!(
+            existing_error,
+            StorageError::InsecureStoreDirectory {
+                ref path,
+                issue: StoreDirectoryIssue::GroupOrOtherAccess { mode: 0o755 },
+            } if path == &copied_store
+        ),
+        "unexpected open_existing error: {existing_error:?}"
+    );
+    let existing_rendered = existing_error.to_string();
+    assert!(existing_rendered.contains(&copied_store.display().to_string()));
+    assert!(existing_rendered.contains("0755"));
+    assert!(
+        !copied_store.join("lock.mdb").exists(),
+        "refused open_existing must not let LMDB recreate lock.mdb"
+    );
+
+    let env_existing_error = LmdbEnv::open_existing(&copied_store, 1 << 20)
+        .expect_err("0755 store directory must be refused by LmdbEnv::open_existing");
+    assert!(
+        matches!(
+            env_existing_error,
+            StorageError::InsecureStoreDirectory {
+                ref path,
+                issue: StoreDirectoryIssue::GroupOrOtherAccess { mode: 0o755 },
+            } if path == &copied_store
+        ),
+        "unexpected LmdbEnv::open_existing error: {env_existing_error:?}"
+    );
+    assert!(
+        !copied_store.join("lock.mdb").exists(),
+        "refused LmdbEnv::open_existing must not let LMDB recreate lock.mdb"
+    );
+
+    std::fs::set_permissions(&copied_store, std::fs::Permissions::from_mode(0o700))
+        .expect("restore copied store to 0700");
+    LmdbBackend::open(copied_root.path())
+        .await
+        .expect("writable open succeeds after 0700 fix, proving refused read-only open never touched heed's registry");
+
+    let readonly_root = tempfile::tempdir().expect("readonly tempdir");
+    let readonly_store = backend::store_dir(readonly_root.path());
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&readonly_store)
+        .expect("create readonly store dir");
+    std::fs::copy(
+        backend::store_file(seeded_root.path()),
+        backend::store_file(readonly_root.path()),
+    )
+    .expect("copy data.mdb");
+    std::fs::set_permissions(&readonly_store, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod readonly store 0755");
+    LmdbBackend::open_existing(readonly_root.path())
+        .await
+        .expect_err("0755 readonly copy must be refused");
+    std::fs::set_permissions(&readonly_store, std::fs::Permissions::from_mode(0o700))
+        .expect("restore readonly store to 0700");
+    LmdbBackend::open_existing(readonly_root.path())
+        .await
+        .expect("fixing the mode to 0700 lets open_existing succeed");
+
+    let newline_parent = tempfile::tempdir().expect("newline tempdir");
+    let newline_root = newline_parent.path().join("store\nforged: ok");
+    let newline_store = backend::store_dir(&newline_root);
+    std::fs::create_dir_all(&newline_store).expect("create newline store dir");
+    std::fs::set_permissions(&newline_store, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod newline store 0755");
+    let newline_error = LmdbBackend::open(&newline_root)
+        .await
+        .expect_err("newline-bearing 0755 store must be refused");
+    let newline_rendered = newline_error.to_string();
+    assert_eq!(
+        newline_rendered.lines().count(),
+        1,
+        "rendered error must stay on one line: {newline_rendered:?}"
+    );
+    assert!(
+        !newline_rendered.chars().any(char::is_control),
+        "rendered error must escape control characters: {newline_rendered:?}"
+    );
+    assert!(newline_rendered.contains(r"store\nforged: ok"));
+
+    let seeded_store = backend::store_dir(seeded_root.path());
+    std::fs::set_permissions(&seeded_store, std::fs::Permissions::from_mode(0o755))
+        .expect("widen already-opened store to 0755");
+    let reopen_error = LmdbBackend::open(seeded_root.path())
+        .await
+        .expect_err("widening an already-opened store must still be refused on reopen");
+    assert!(
+        matches!(
+            reopen_error,
+            StorageError::InsecureStoreDirectory {
+                ref path,
+                issue: StoreDirectoryIssue::GroupOrOtherAccess { mode: 0o755 },
+            } if path == &seeded_store
+        ),
+        "unexpected reopen error: {reopen_error:?}"
+    );
+
+    let setgid_root = tempfile::tempdir().expect("setgid tempdir");
+    let setgid_store = backend::store_dir(setgid_root.path());
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&setgid_store)
+        .expect("create store dir");
+    std::fs::set_permissions(&setgid_store, std::fs::Permissions::from_mode(0o2700))
+        .expect("set 02700");
+    LmdbBackend::open(setgid_root.path())
+        .await
+        .expect("02700 carries no group/other access and must still open");
+}
+
+#[cfg(all(feature = "lmdb", unix))]
+#[tokio::test]
+async fn a_symlinked_store_directory_is_refused() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    use nostream_storage::{LmdbBackend, LmdbEnv, StorageError, StoreDirectoryIssue, backend};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let target = tempfile::tempdir().expect("target tempdir");
+    let real_store = target.path().join("real-lmdb");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&real_store)
+        .expect("create 0700 target dir");
+
+    let link_store = backend::store_dir(root.path());
+    std::os::unix::fs::symlink(&real_store, &link_store).expect("create symlink");
+
+    let open_error = LmdbBackend::open(root.path())
+        .await
+        .expect_err("symlinked store directory must be refused by LmdbBackend::open");
+    assert!(
+        matches!(
+            open_error,
+            StorageError::InsecureStoreDirectory {
+                ref path,
+                issue: StoreDirectoryIssue::Symlink,
+            } if path == &link_store
+        ),
+        "unexpected open error: {open_error:?}"
+    );
+    assert!(
+        std::fs::read_dir(&real_store)
+            .expect("read real store")
+            .next()
+            .is_none(),
+        "refused open must not create files inside the symlink target"
+    );
+
+    let existing_error = LmdbBackend::open_existing(root.path())
+        .await
+        .expect_err("symlinked store directory must be refused by LmdbBackend::open_existing");
+    assert!(
+        matches!(
+            existing_error,
+            StorageError::InsecureStoreDirectory {
+                ref path,
+                issue: StoreDirectoryIssue::Symlink,
+            } if path == &link_store
+        ),
+        "unexpected open_existing error: {existing_error:?}"
+    );
+
+    let trailing_slash = PathBuf::from(format!("{}/", link_store.display()));
+    let trailing_dot = link_store.join(".");
+    for variant in [&trailing_slash, &trailing_dot] {
+        let error = LmdbEnv::open(variant, 1 << 20)
+            .expect_err("trailing slash/dot on a symlink must still be refused by open");
+        assert!(
+            matches!(
+                error,
+                StorageError::InsecureStoreDirectory {
+                    issue: StoreDirectoryIssue::Symlink,
+                    ..
+                }
+            ),
+            "unexpected open error for {}: {error:?}",
+            variant.display()
+        );
+        let error = LmdbEnv::open_existing(variant, 1 << 20)
+            .expect_err("trailing slash/dot on a symlink must still be refused by open_existing");
+        assert!(
+            matches!(
+                error,
+                StorageError::InsecureStoreDirectory {
+                    issue: StoreDirectoryIssue::Symlink,
+                    ..
+                }
+            ),
+            "unexpected open_existing error for {}: {error:?}",
+            variant.display()
+        );
+    }
+
+    let dangling_root = tempfile::tempdir().expect("dangling tempdir");
+    let dangling_target = dangling_root.path().join("missing-target");
+    let dangling_store = backend::store_dir(dangling_root.path());
+    std::os::unix::fs::symlink(&dangling_target, &dangling_store).expect("create dangling symlink");
+
+    let dangling_open_error = LmdbBackend::open(dangling_root.path())
+        .await
+        .expect_err("dangling symlink must be refused by open");
+    assert!(
+        matches!(
+            dangling_open_error,
+            StorageError::InsecureStoreDirectory {
+                ref path,
+                issue: StoreDirectoryIssue::Symlink,
+            } if path == &dangling_store
+        ),
+        "unexpected dangling open error: {dangling_open_error:?}"
+    );
+    assert!(
+        !dangling_target.exists(),
+        "refusing a dangling symlink must not create its target"
+    );
+
+    let dangling_existing_error = LmdbEnv::open_existing(&dangling_store, 1 << 20)
+        .expect_err("dangling symlink must be refused by open_existing");
+    assert!(
+        matches!(
+            dangling_existing_error,
+            StorageError::InsecureStoreDirectory {
+                ref path,
+                issue: StoreDirectoryIssue::Symlink,
+            } if path == &dangling_store
+        ),
+        "unexpected dangling open_existing error: {dangling_existing_error:?}"
+    );
+}
+
+#[cfg(feature = "lmdb")]
+#[tokio::test]
+async fn a_non_directory_store_path_is_refused() {
+    use nostream_storage::{LmdbBackend, StorageError, StoreDirectoryIssue, backend};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let file_store = backend::store_dir(root.path());
+    std::fs::write(&file_store, b"not a directory").expect("write regular file");
+
+    let open_error = LmdbBackend::open(root.path())
+        .await
+        .expect_err("regular file at store path must be refused by open");
+    assert!(
+        matches!(
+            open_error,
+            StorageError::InsecureStoreDirectory {
+                ref path,
+                issue: StoreDirectoryIssue::NotADirectory,
+            } if path == &file_store
+        ),
+        "unexpected open error: {open_error:?}"
+    );
+
+    let existing_error = LmdbBackend::open_existing(root.path())
+        .await
+        .expect_err("regular file at store path must be refused by open_existing");
+    assert!(
+        matches!(
+            existing_error,
+            StorageError::InsecureStoreDirectory {
+                ref path,
+                issue: StoreDirectoryIssue::NotADirectory,
+            } if path == &file_store
+        ),
+        "unexpected open_existing error: {existing_error:?}"
+    );
+}
+
+#[cfg(feature = "lmdb")]
+#[test]
+fn open_existing_on_a_missing_store_directory_keeps_the_open_lmdb_error() {
+    use nostream_storage::{LmdbEnv, StorageError, backend};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let missing_store = backend::store_dir(root.path());
+
+    let error = LmdbEnv::open_existing(&missing_store, 1 << 20)
+        .expect_err("missing store directory must fail open_existing");
+    assert!(
+        matches!(error, StorageError::OpenLmdb { ref path, .. } if path == &missing_store),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        !missing_store.exists(),
+        "open_existing must not create a missing directory"
+    );
+}
+
+#[cfg(feature = "lmdb")]
+#[tokio::test]
+async fn open_existing_names_missing_newer_databases_and_creates_nothing() {
+    use heed::types::Bytes;
+
+    use nostream_storage::lmdb::LMDB_MAP_SIZE;
+    use nostream_storage::{LmdbBackend, LmdbEnv, StorageError, backend};
+
+    // The 30 named databases of a store written before peering payments were added.
+    const LEGACY_DATABASES: [&str; 30] = [
+        "events",
+        "events_by_created_at",
+        "events_by_author",
+        "events_deleted",
+        "events_expiring",
+        "replaceable",
+        "tags",
+        "users",
+        "invoices",
+        "invoices_pending",
+        "nip05_verifications",
+        "nip05_by_last_checked_at",
+        "invite_codes",
+        "invite_codes_by_created_at",
+        "invite_codes_by_expires_at",
+        "dvm_jobs",
+        "dvm_jobs_by_status_created_at",
+        "reports",
+        "reports_by_event_id",
+        "reports_actionable_by_created_at",
+        "reports_actionable_event",
+        "reports_actionable_pubkey",
+        "notification_outbox",
+        "outbox_by_status_created_at",
+        "outbox_by_status_updated_at",
+        "notification_delivery_log",
+        "delivery_log_by_created_at",
+        "delivery_log_by_outbox",
+        "events_by_term",
+        "meta",
+    ];
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let store = backend::store_dir(root.path());
+    let environment = LmdbEnv::open(&store, LMDB_MAP_SIZE).expect("legacy store opens");
+    {
+        let mut transaction = environment
+            .env()
+            .write_txn()
+            .expect("legacy write transaction opens");
+        for name in LEGACY_DATABASES {
+            environment
+                .env()
+                .create_database::<Bytes, Bytes>(&mut transaction, Some(name))
+                .expect("legacy database creates");
+        }
+        transaction.commit().expect("legacy schema commits");
+    }
+    let env = environment.env().clone();
+    drop(environment);
+    env.prepare_for_closing().wait();
+
+    let data_file = backend::store_file(root.path());
+    let before = std::fs::read(&data_file).expect("the legacy data file reads");
+    let error = LmdbBackend::open_existing(root.path())
+        .await
+        .expect_err("a store missing newer databases must be refused");
+    assert!(
+        matches!(error, StorageError::OutdatedStore { .. }),
+        "unexpected error: {error:?}"
+    );
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("peering_payments, peering_payments_by_status_period_end"),
+        "the refusal names every missing database: {rendered}"
+    );
+    assert!(
+        rendered.contains("Upgrade prerequisite"),
+        "the refusal names the upgrade prerequisite: {rendered}"
+    );
+    assert!(
+        rendered.contains("writable build") && rendered.contains("`LmdbBackend::open`"),
+        "the prerequisite gives the operator a writable open: {rendered}"
+    );
+    assert!(
+        rendered.contains("initialization-only writable open with the relay stopped"),
+        "the prerequisite names an initialization-only open with the relay offline: {rendered}"
+    );
+    assert!(
+        rendered.contains("not `nostreamd`") && rendered.contains("relay.restarted"),
+        "the prerequisite refuses daemon startup and says why: {rendered}"
+    );
+    assert!(
+        rendered.contains("not `--verify`"),
+        "the prerequisite is explicit that verification is not the writable open: {rendered}"
+    );
+    assert!(
+        rendered.contains(&store.display().to_string()),
+        "the refusal names the store: {rendered}"
+    );
+    assert_eq!(
+        std::fs::read(&data_file).expect("the data file reads after refusal"),
+        before,
+        "read-only open_existing did not create the missing named databases or mutate rows"
+    );
 }
