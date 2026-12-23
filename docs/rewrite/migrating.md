@@ -23,7 +23,7 @@ Usage: nostream migrate pg-to-lmdb [OPTIONS] --target <DIR>
 Options:
       --target <DIR>     The store root (the environment lives under `<DIR>/lmdb`)
       --batch-size <N>   Rows per batch, and the page size verify reads with  [default: 1000]
-      --verify           Verify the store against its manifest and copy nothing
+      --verify           Verify the store against the manifest and recorded source counts
 exit 0
 ```
 
@@ -164,21 +164,78 @@ exit 1
 Starting over therefore takes a fresh `--target`, or removing the manifest and the store
 together — which is what the help text says and what the two refusals protect.
 
+**A manifest of the previous format is the same dead end.** A copy interrupted under a build
+that wrote `format: 1` or `format: 2` cannot advance that manifest: this tool refuses it by its
+format, `… manifest format 1 is not supported; this tool reads and writes 3; restart on a fresh
+--target` (`crates/nostream-cli/src/commands/migrate.rs:697-705`), and because a store that holds
+rows and carries no manifest is refused too, the run restarts on a fresh `--target` (ADR 0013,
+D7). The format-2 refusal is deliberate: that manifest has no `peering_payments` entry. The
+refusal is the copy arm's as well as `--verify`'s: the copy reads the manifest before it dials
+the source (`crates/nostream-cli/src/commands/migrate.rs:96`, `:170`).
+
 [unverified] because the copy's own rows refusal is only reached after the source connects, and
 no Postgres exists here: its sentence above is a code reading
 (`crates/nostream-cli/src/commands/migrate.rs:163-171`), not a transcript, and the resume path
 rests on the manifest's fields (`:7-10`, `:427-436`).
 
+## What a copy prints
+
+The copy prints as it goes, on stdout, and the closing lines come last. The formats below are
+ADR 0013's D13, taken from the in-process harness
+(`crates/nostream-cli/tests/migrate_cli.rs`), not from a terminal transcript: no Postgres
+exists in this sandbox to copy.
+
+For every incomplete table the manifest records progress for, before its first read:
+
+```
+Resuming {table} from {rows}/{source_rows} rows, after {cursor}
+```
+
+and for a table's first batch, each crossing of 100 000 rows, the read that completes it, and
+the one read of an empty table:
+
+```
+{table}: {rows}/{source_rows} rows, after {cursor}
+```
+
+`{cursor}` is the manifest's `after` in hex, `none` before a table's first batch, and
+`after redacted` for `invite_codes`, whose cursor is the invite code itself (ADR 0013, D5).
+
+The closing block is four lines, in this order:
+
+```
+Migrated {total} rows in {ms} ms
+Events throughput: {rate} events/s
+Store: {path}
+Migration total: {rows} rows ({total} this run)
+```
+
+The first three are ADR 0013 D8's and D6's; the last is the migration's own total, the sum the
+manifest's entries carry, beside this run's count. `{total}` is this run's own row count — D8's —
+and the last line's `{rows}` is the migration's sum.
+
+A closed stdout (`… | head`) ends the copy at the first progress line that fails to write, with
+exit 1 and `Migration failed: unable to write the migration's output: …`; the manifest keeps
+every batch that was durable, so re-running the same command resumes.
+
 ## Verify
 
-`--verify` reads the store and compares it to **its own manifest**, table by table: the rows the
-store's scan returns against the manifest's `rows`, and the row sum against the manifest's
-`checksum` (`crates/nostream-cli/src/commands/migrate.rs:294-350`). It reads nothing from the
-source. A store that matches the manifest verifies clean whether or not the source ever held
-those rows.
+`--verify` reads the store and compares it to the manifest, table by table, and to the source
+count the copy recorded: the rows the store's scan returns against the manifest's `rows`, the
+row sum against the manifest's `checksum`, and the same row count against the manifest's
+`source_rows` — the source's own `count(*)`, taken once before that table's first page
+(`crates/nostream-cli/src/commands/migrate.rs:311-392`). It reads nothing from the source. A
+store that matches the manifest verifies clean only when its row count also matches what the
+source held, so a copy that ended a table early is refused rather than called complete.
 
-Demonstrated by handing the tool a manifest of the right shape that records no rows, beside a
-store holding three events:
+A clean run prints the claim it checked:
+
+```
+Verified 10 tables, 30 rows: the store matches the manifest, and the copy read every source row
+```
+
+Demonstrated by handing the tool a manifest of the right shape (format 3) that records no rows,
+beside a store holding three events:
 
 ```
 $ nostream-cli migrate pg-to-lmdb --target /tmp/046-scratch/mig/seed --verify
@@ -189,34 +246,57 @@ $ nostream-cli migrate pg-to-lmdb --target /tmp/046-scratch/mig/seed --verify
 [nip05_verifications] the manifest is incomplete
 [notification_delivery_log] the manifest is incomplete
 [notification_outbox] the manifest is incomplete
+[peering_payments] the manifest is incomplete
 [reports] the manifest is incomplete
 [users] the manifest is incomplete
 exit 1
 ```
 
-`manifest 0 rows, target 3 rows` is the whole point: the target's number is the store's own, and
-the number it is compared to is the manifest's — not the source's row count. The manifest's rows
-and checksum are folded from the same batches the store received, so a source read that ended a
-table early is recorded as that table's complete total and verifies clean.
+`manifest 0 rows, target 3 rows` is the target-side half: the target's number is the store's
+own, and the number it is compared to is the manifest's. The source-side half is
+`[<table>] source {n} rows, target {m} rows`, which fires when the store's count differs from
+the source count the copy recorded; both failures exit 1.
 
-That is [#1306](https://github.com/cameri/nostream/issues/1306): `verify` proves the store
-matches its manifest, not that the manifest matches the source. And
-[#1314](https://github.com/cameri/nostream/issues/1314) records the other half of the gap —
-neither the copy loop nor the verify loop has an executing test, so a cursor or checksum
-regression reaches a cutover unmeasured.
+That gap was [#1306](https://github.com/cameri/nostream/issues/1306): `verify` proved the store
+matched its manifest, not that the copy had read the whole source, because a source read that
+ended a table early was recorded as that table's complete total and verified clean against
+itself. The manifest now records the source's own count per table and verify asserts it, and the
+short-page case is an executing test — `a_short_page_from_the_source_is_refused_by_verify` in
+`crates/nostream-cli/tests/migrate_cli.rs` — so a cursor or checksum regression that truncates a
+table reaches the cutover as a failure. [#1314](https://github.com/cameri/nostream/issues/1314),
+which recorded that neither the copy loop nor the verify loop had an executing test, no longer
+describes this tree: the copy and verify passes are driven by the tests in that file.
 
-Two refusals guard the manifest's shape before any table is scanned:
+Two refusals guard the manifest's shape before any table is scanned — the format one applies to
+the copy arm too, and what it means for an interrupted run is §Resume's:
 
 ```
-$ echo '{"format":2,...}' > /tmp/046-scratch/mig/seed/migration-manifest.json
+$ echo '{"format":1,...}' > /tmp/046-scratch/mig/seed/migration-manifest.json
 $ nostream-cli migrate pg-to-lmdb --target /tmp/046-scratch/mig/seed --verify
-Migration failed: /tmp/046-scratch/mig/seed/migration-manifest.json: manifest format 2 is not supported; this tool reads and writes 1
+Migration failed: /tmp/046-scratch/mig/seed/migration-manifest.json: manifest format 1 is not supported; this tool reads and writes 3; restart on a fresh --target
 exit 1
 
 $ nostream-cli migrate pg-to-lmdb --target /tmp/046-scratch/mig/empty --verify
 No store at /tmp/046-scratch/mig/empty/lmdb: a re-run resumes once the store is back. To start over, use a fresh --target, or remove /tmp/046-scratch/mig/empty/migration-manifest.json and the store together
 exit 1
 ```
+
+**An older store missing a newer named database.** `--verify` and a rerun against a completed
+manifest open the store read-only and never create named databases. A store written before this
+build added a named database (for example the two `peering_payments` databases) is refused with
+a `StorageError::OutdatedStore` refusal naming every absent database and the upgrade prerequisite:
+keep the relay stopped (ADR 0013 D9) and open the store once for initialization through
+`LmdbBackend::open` with a writable build of the current version so it creates the missing
+databases, then re-run verification. That prerequisite is not `--verify` and not daemon startup:
+`nostreamd --data-dir` does not select LMDB (Postgres is the default), and an LMDB daemon
+startup enqueues `relay.restarted` into the manifest-covered `notification_outbox` before
+serving, which would change the rows verification checks. The refusal also names the alternative for a migration target,
+starting over on a fresh `--target`. The failed verify creates no named database and mutates no
+row; the initialization-only writable open creates only the missing names, and an older build
+ignores extra named databases if rolled back before any new-feature writes. ADR 0011 records the decision and the rollback implications. The
+storage-level refusal is covered by `open_existing_names_missing_newer_databases_and_creates_nothing`
+and the CLI refusal, non-mutation, and post-upgrade success by
+`verify_refuses_an_older_store_missing_newer_databases_with_the_upgrade_prerequisite`.
 
 **The source half cannot run here.** No Postgres, no Docker daemon: the copy was never executed
 end to end in this sandbox, so what the copy does with a live database is the ADR's and the
@@ -270,11 +350,12 @@ sentence rests on the copy's read-only source access, which is
 - **The two tables that do not move.** `event_tags` is a trigger-maintained index the LMDB
   event write keeps instead, and `user_subscriptions` has a TypeScript repository and no Rust
   trait yet. Both are recorded in the manifest as `not_migrated`
-  (`crates/nostream-storage/src/migration.rs:64`) and in
+  (`crates/nostream-storage/src/migration.rs:67`) and in
   `crates/nostream-storage/src/lib.rs:26-33`; the subscription surface is #1036's.
 - **The cutover run itself.** A parallel run, a cutover date and the TypeScript retirement are
   #869's; this page moves a store, not a deployment.
-- **What `verify` cannot tell you** is stated above rather than repeated here: it is the
-  manifest's yardstick, not the source's (#1306), and its loop has no executing test (#1314).
+- **What `verify` cannot tell you** is stated above rather than repeated here: the source count
+  is cardinality, not content, so it proves how many rows the copy moved and not what they held
+  (ADR 0013, D4).
 - **Performance.** How long a copy takes, at what batch size, and what it does to the source's
   load is the benchmark's (#1132 needs a host with Docker to measure the TypeScript side).

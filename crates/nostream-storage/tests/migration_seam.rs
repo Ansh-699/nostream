@@ -10,7 +10,10 @@
 use chrono::{DateTime, TimeZone, Utc};
 use nostream_core::{Event, EventId, Kind, Pubkey, Signature};
 use nostream_storage::migration::MigrationRow;
-use nostream_storage::repositories::{EventRecord, Report, ReportType};
+use nostream_storage::repositories::{
+    EventRecord, Invoice, InvoicePurpose, InvoiceStatus, InvoiceUnit, PeeringPayment,
+    PeeringPaymentDirection, PeeringPaymentStatus, Report, ReportType,
+};
 
 fn instant(text: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(text)
@@ -41,6 +44,56 @@ fn record(row_id: Option<&str>, content: &str, first_seen: DateTime<Utc>) -> Eve
 
 fn canonical(row: &MigrationRow) -> Vec<u8> {
     row.canonical().expect("a row serialises")
+}
+
+#[test]
+fn an_admission_invoice_keeps_its_pre_peering_canonical_bytes() {
+    let epoch = instant("2020-01-01T00:00:00Z");
+    let invoice = Invoice {
+        id: "invoice-1".to_owned(),
+        pubkey: Pubkey::from_byte_array([0; 32]),
+        bolt11: "lnbc1".to_owned(),
+        amount_requested: 1_000,
+        amount_paid: None,
+        unit: InvoiceUnit::Msats,
+        status: InvoiceStatus::Pending,
+        purpose: InvoicePurpose::Admission,
+        term_amount_msats: None,
+        term_period_seconds: None,
+        description: "admission".to_owned(),
+        confirmed_at: None,
+        expires_at: None,
+        updated_at: epoch,
+        created_at: epoch,
+        verify_url: None,
+    };
+    let zeros = "0".repeat(64);
+    let expected = format!(
+        concat!(
+            "{{\"Invoice\":{{\"id\":\"invoice-1\",\"pubkey\":\"{}\",\"bolt11\":\"lnbc1\",",
+            "\"amount_requested\":1000,\"amount_paid\":null,\"unit\":\"msats\",",
+            "\"status\":\"pending\",\"description\":\"admission\",\"confirmed_at\":null,",
+            "\"expires_at\":null,\"updated_at\":\"2020-01-01T00:00:00Z\",",
+            "\"created_at\":\"2020-01-01T00:00:00Z\",\"verify_url\":null}}}}"
+        ),
+        zeros
+    );
+    assert_eq!(
+        String::from_utf8(canonical(&MigrationRow::Invoice(invoice.clone()))).expect("utf-8"),
+        expected
+    );
+
+    // A peering invoice is new data and carries the new fields.
+    let peering = Invoice {
+        purpose: InvoicePurpose::Peering,
+        term_amount_msats: Some(21_000),
+        term_period_seconds: Some(2_592_000),
+        ..invoice
+    };
+    let bytes = String::from_utf8(canonical(&MigrationRow::Invoice(peering))).expect("utf-8");
+    assert!(bytes.contains("\"purpose\":\"peering\""));
+    assert!(bytes.contains("\"term_amount_msats\":21000"));
+    assert!(bytes.contains("\"term_period_seconds\":2592000"));
 }
 
 #[test]
@@ -127,4 +180,39 @@ fn the_canonical_projection_drops_the_row_id_and_truncates_instants() {
         event.event.id.as_bytes().to_vec()
     );
     assert_eq!(report.key(), vec![0x80, 0x00, 0x00, 0x01]);
+}
+
+#[test]
+fn a_peering_payment_key_is_the_pubkey_then_the_direction_byte() {
+    let epoch = instant("2020-01-01T00:00:00Z");
+    let payment = PeeringPayment {
+        peer_pubkey: Pubkey::from_byte_array([7; 32]),
+        direction: PeeringPaymentDirection::Sell,
+        status: PeeringPaymentStatus::Active,
+        current_invoice_id: None,
+        renewal_invoice_id: None,
+        period_start: Some(epoch),
+        period_end: Some(epoch),
+        term_amount_msats: None,
+        term_period_seconds: None,
+        last_settled_invoice_id: None,
+        last_settled_at: None,
+        last_checked_at: None,
+        last_error: None,
+        created_at: epoch,
+        updated_at: epoch,
+    };
+    let row = MigrationRow::PeeringPayment(payment.clone());
+    let mut expected = vec![7; 32];
+    expected.push(0);
+    assert_eq!(row.key(), expected);
+    assert_eq!(row.table().name(), "peering_payments");
+
+    let buy = MigrationRow::PeeringPayment(PeeringPayment {
+        direction: PeeringPaymentDirection::Buy,
+        ..payment
+    });
+    let mut expected_buy = vec![7; 32];
+    expected_buy.push(1);
+    assert_eq!(buy.key(), expected_buy);
 }

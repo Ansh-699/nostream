@@ -32,6 +32,54 @@ where
     row.as_ref().map(super::rows::user).transpose()
 }
 
+/// `findAdmittedPubkeys`: admitted, not vanished, ascending by pubkey
+/// (`src/repositories/user-repository.ts:126-137`). NULL flags never satisfy either predicate,
+/// which is the capture's `is_admitted = true AND is_vanished = false`.
+pub(crate) async fn find_admitted_pubkeys<'e, E>(
+    executor: E,
+    limit: u64,
+) -> Result<Vec<Pubkey>, StorageError>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let mut args = Args::default();
+    let limit_slot = args.push(Arg::BigInt(i64::try_from(limit).unwrap_or(i64::MAX)));
+    let sql = format!(
+        "SELECT pubkey FROM users WHERE is_admitted = true AND is_vanished = false \
+         ORDER BY pubkey ASC LIMIT {limit_slot}"
+    );
+    let rows = EventQuery { sql, args }
+        .into_query()
+        .fetch_all(executor)
+        .await?;
+
+    rows.iter()
+        .map(|row| {
+            super::rows::bytes_to_pubkey(row.try_get::<Vec<u8>, _>("pubkey")?, "users.pubkey")
+        })
+        .collect()
+}
+
+/// The users revision sequence: every trigger-bumped users write advances `last_value`.
+pub(crate) async fn revision<'e, E>(executor: E) -> Result<u64, StorageError>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let row = EventQuery {
+        sql: "SELECT last_value FROM users_revision_seq".to_owned(),
+        args: Args::default(),
+    }
+    .into_query()
+    .fetch_one(executor)
+    .await?;
+
+    let value: i64 = row.try_get("last_value")?;
+    u64::try_from(value).map_err(|_| StorageError::ValueOutOfRange {
+        column: "users_revision_seq.last_value",
+        value: value.to_string(),
+    })
+}
+
 /// `upsert`: inserts the row or updates the fields the patch carries. `balance` and
 /// `created_at` are never touched.
 pub(crate) async fn upsert<'e, E>(executor: E, patch: &UserPatch) -> Result<u64, StorageError>
@@ -150,14 +198,16 @@ where
         "INSERT INTO users (pubkey, is_admitted, balance, is_vanished, created_at, updated_at) \
          VALUES ({pubkey_slot}, false, 0, {vanished_slot}, {now_slot}, {created_slot}) \
          ON CONFLICT (pubkey) DO UPDATE SET is_vanished = excluded.is_vanished, \
-         updated_at = excluded.updated_at"
+         updated_at = excluded.updated_at \
+         WHERE users.is_vanished IS DISTINCT FROM excluded.is_vanished"
     );
 
-    Ok(EventQuery { sql, args }
+    EventQuery { sql, args }
         .into_query()
         .execute(executor)
-        .await?
-        .rows_affected())
+        .await?;
+    // The upsert still names one user when the flag already held (ADR 0018).
+    Ok(1)
 }
 
 /// `admitUser`: the schema function, which asserts a serializable transaction.

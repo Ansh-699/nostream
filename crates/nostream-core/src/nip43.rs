@@ -2,8 +2,9 @@
 //! `src/utils/nip43-invites.ts`.
 //!
 //! The pure half is implemented: the invite code's entropy, the limits the settings
-//! resolve, and the relay-signed kind-28935 event that answers a REQ. Persisting the code is
-//! the REQ handler's call into `InviteCodeRepository`; [`InviteCode`] is the row shape.
+//! resolve, the relay-signed kind-28935 event that answers a REQ, and the relay-signed
+//! kind-13534 membership list. Persisting the code is the REQ handler's call into
+//! `InviteCodeRepository`; [`InviteCode`] is the row shape.
 
 use crate::error::CoreError;
 use crate::event::{Event, Kind, Pubkey};
@@ -24,6 +25,10 @@ pub const DEFAULT_INVITE_MAX_USES: u32 = 1;
 /// The default lifetime of one minted code (`DEFAULT_INVITE_CODE_EXPIRY_SECONDS`,
 /// `src/utils/nip43-invites.ts:11`).
 pub const DEFAULT_INVITE_CODE_EXPIRY_SECONDS: u64 = 600;
+
+/// The most members one published kind-13534 membership list carries
+/// (`MAX_MEMBERSHIP_LIST_ENTRIES`, `src/utils/nip43-membership.ts:17`).
+pub const MAX_MEMBERSHIP_LIST_ENTRIES: usize = 10_000;
 
 /// The limits one minted code carries (`resolveInviteCodeLimits`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +111,67 @@ pub fn build_invite_code_event(
     Ok(event)
 }
 
+/// Builds the relay-signed kind-13534 membership list (`buildMembershipListEvent`,
+/// `src/utils/nip43-membership.ts:23-44`).
+///
+/// The NIP-70 `-` tag comes first, then one `member` tag per pubkey in the order given: the
+/// query's ascending order, never sorted here. A list with no members is exactly `[["-"]]`.
+pub fn build_membership_list_event(
+    secret_key: &[u8; 32],
+    members: &[Pubkey],
+    created_at: i64,
+) -> Result<Event, CoreError> {
+    let mut tags = vec![vec!["-".to_owned()]];
+    tags.extend(
+        members
+            .iter()
+            .map(|member| vec!["member".to_owned(), member.to_string()]),
+    );
+
+    let mut event = Event {
+        id: crate::event::EventId::from_byte_array([0; 32]),
+        pubkey: crate::event::Pubkey::from_byte_array([0; 32]),
+        created_at,
+        kind: Kind(13_534),
+        tags,
+        content: String::new(),
+        sig: crate::event::Signature::from_byte_array([0; 64]),
+    };
+
+    crate::crypto::sign_event(secret_key, &mut event)?;
+
+    Ok(event)
+}
+
+/// Whether `stored_tags` is exactly the tag list [`build_membership_list_event`] writes for
+/// `members`: the NIP-70 `-` tag first, then one `member` tag per pubkey in the order given.
+///
+/// Exact sequence, not set equality: a different order, a duplicate, an extra tag, an arity
+/// other than 1 or 2, a missing protected tag or a value [`Pubkey`] refuses is not a match.
+/// A matching comparison allocates nothing, comparing values as borrowed slices and parsing
+/// them into the 32-byte array; a refused value's error is built by the parser and dropped.
+pub fn membership_list_tags_match(stored_tags: &[Vec<String>], members: &[Pubkey]) -> bool {
+    let Some((protected, rest)) = stored_tags.split_first() else {
+        return false;
+    };
+
+    if protected.len() != 1 || protected[0] != "-" {
+        return false;
+    }
+
+    if rest.len() != members.len() {
+        return false;
+    }
+
+    members.iter().zip(rest).all(|(member, tag)| {
+        tag.len() == 2
+            && tag[0] == "member"
+            && tag[1]
+                .parse::<Pubkey>()
+                .is_ok_and(|parsed| parsed == *member)
+    })
+}
+
 /// Whether a kind is the membership join request (`src/utils/nip43.ts`).
 pub fn is_join_request(kind: Kind) -> bool {
     kind == Kind(28_934)
@@ -173,5 +239,124 @@ mod tests {
         assert!(is_request_timestamp_valid(now + 600, now));
         assert!(!is_request_timestamp_valid(now - 601, now));
         assert!(!is_request_timestamp_valid(now + 3600, now));
+    }
+
+    fn member(byte: u8) -> Pubkey {
+        Pubkey::from_byte_array([byte; 32])
+    }
+
+    #[test]
+    fn membership_list_event_has_the_captures_kind_tags_and_signature() {
+        let secret = [1u8; 32];
+        let first = member(0xaa);
+        let second = member(0xbb);
+
+        let event = build_membership_list_event(&secret, &[first, second], 1_700_000_000).unwrap();
+
+        assert_eq!(event.kind, Kind(13_534));
+        assert_eq!(event.pubkey, crate::crypto::public_key(&secret).unwrap());
+        assert_eq!(event.created_at, 1_700_000_000);
+        assert_eq!(event.content, "");
+        assert_eq!(
+            event.tags,
+            vec![
+                vec!["-".to_owned()],
+                vec!["member".to_owned(), first.to_string()],
+                vec!["member".to_owned(), second.to_string()],
+            ]
+        );
+        assert!(event.is_protected());
+        crate::crypto::verify_event_signature(&event).expect("the relay-signed event verifies");
+    }
+
+    #[test]
+    fn an_empty_membership_list_has_only_the_protected_tag() {
+        let event = build_membership_list_event(&[1u8; 32], &[], 1_700_000_000).unwrap();
+
+        assert_eq!(event.tags, vec![vec!["-".to_owned()]]);
+        assert!(event.is_protected());
+    }
+
+    #[test]
+    fn the_membership_list_builder_keeps_the_member_order_it_is_given() {
+        let first = member(0xaa);
+        let second = member(0xbb);
+
+        let event =
+            build_membership_list_event(&[1u8; 32], &[second, first], 1_700_000_000).unwrap();
+
+        assert_eq!(event.tags[1][1], second.to_string());
+        assert_eq!(event.tags[2][1], first.to_string());
+    }
+
+    #[test]
+    fn the_membership_tags_match_the_builders_output() {
+        let first = member(0xaa);
+        let second = member(0xbb);
+
+        let event =
+            build_membership_list_event(&[1u8; 32], &[first, second], 1_700_000_000).unwrap();
+        assert!(membership_list_tags_match(&event.tags, &[first, second]));
+
+        let empty = build_membership_list_event(&[1u8; 32], &[], 1_700_000_000).unwrap();
+        assert!(membership_list_tags_match(&empty.tags, &[]));
+    }
+
+    #[test]
+    fn a_list_that_is_not_the_builders_output_is_not_a_match() {
+        let first = member(0xaa);
+        let second = member(0xbb);
+        let member_tag = |pubkey: Pubkey| vec!["member".to_owned(), pubkey.to_string()];
+        let protected = vec!["-".to_owned()];
+        let canonical = vec![protected.clone(), member_tag(first), member_tag(second)];
+
+        assert!(!membership_list_tags_match(
+            &canonical,
+            &[first, member(0xcc)]
+        ));
+        assert!(!membership_list_tags_match(
+            &[protected.clone(), member_tag(second), member_tag(first)],
+            &[first, second]
+        ));
+        assert!(!membership_list_tags_match(
+            &[protected.clone(), member_tag(first), member_tag(first)],
+            &[first]
+        ));
+
+        let mut extra = canonical.clone();
+        extra.push(member_tag(first));
+        assert!(!membership_list_tags_match(&extra, &[first, second]));
+
+        assert!(!membership_list_tags_match(
+            &[
+                protected.clone(),
+                vec!["member".to_owned(), first.to_string(), "extra".to_owned()],
+                member_tag(second),
+            ],
+            &[first, second]
+        ));
+        assert!(!membership_list_tags_match(
+            &canonical[1..],
+            &[first, second]
+        ));
+        assert!(!membership_list_tags_match(&[], &[]));
+        assert!(!membership_list_tags_match(&[vec!["x".to_owned()]], &[]));
+        assert!(!membership_list_tags_match(
+            &[vec!["-".to_owned(), "extra".to_owned()]],
+            &[]
+        ));
+        assert!(!membership_list_tags_match(
+            &[protected.clone(), vec!["p".to_owned(), first.to_string()]],
+            &[first]
+        ));
+        assert!(!membership_list_tags_match(
+            &[
+                protected.clone(),
+                vec!["member".to_owned(), first.to_string().to_uppercase()],
+                member_tag(second),
+            ],
+            &[first, second]
+        ));
+        assert!(!membership_list_tags_match(&[protected], &[first]));
     }
 }

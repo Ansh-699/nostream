@@ -1,6 +1,7 @@
-//! `nostream-storage` owns the persistence seam: the nine repository traits, the streaming
-//! query surface, the Postgres backend with its embedded migrations, the LMDB backend, the
-//! backend selection and the LMDB environment.
+//! `nostream-storage` owns the persistence seam: the nine capture repository traits plus the
+//! v4 peering payment ledger repository, the streaming query surface, the Postgres backend
+//! with its embedded migrations, the LMDB backend, the backend selection and the LMDB
+//! environment.
 //!
 //! It owns these TypeScript paths from the capture commit
 //! (`242a3001d77149e4d70151ec03060c4ef44a1547`):
@@ -18,7 +19,8 @@
 //! What it deliberately does **not** own: the relay handlers that call these traits, the
 //! payments service, the daemon's backend factory and the tool behind
 //! `nostream-cli migrate pg-to-lmdb`. It owns that tool's seam — [`migration`], the paged source
-//! read and the exact-per-row target write — which exists for that one caller and for no other;
+//! read, its per-table row count and the exact-per-row target write — which exists for that one
+//! caller and for no other;
 //! the copy, its manifest and its verification live in the CLI. The cache is not a cache server:
 //! no Redis client is added and `src/cache/client.ts` / `src/adapters/redis-adapter.ts` are not
 //! ported — the decision and what would overturn it are ADR
@@ -47,7 +49,7 @@ pub mod repositories;
 #[cfg(feature = "lmdb")]
 pub use backend::LmdbEnv;
 pub use backend::data_dir;
-pub use error::StorageError;
+pub use error::{StorageError, StoreDirectoryIssue};
 #[cfg(feature = "lmdb")]
 pub use lmdb::{LmdbBackend, MapUsage};
 pub use opened::Repositories;
@@ -85,7 +87,7 @@ pub const MAX_PAGE_ROWS: u64 = 5_000;
 ///
 /// It is also the ceiling on an **ascending** page, because a backend picks its direction from
 /// whether the filter carries a limit at all — LMDB walks newest-first only when one does
-/// (`lmdb/events.rs:1166`) — so a caller that wants the first rows in time order, rather than
-/// the newest, compares the rows it received against this value to know whether the page was
-/// full.
+/// (`lmdb::events::branch`, setting `descending` from `filter.limit.is_some()`) — so a caller
+/// that wants the first rows in time order, rather than the newest, compares the rows it received
+/// against this value to know whether the page was full.
 pub const DEFAULT_PAGE_ROWS: u64 = 500;

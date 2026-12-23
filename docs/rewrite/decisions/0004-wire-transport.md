@@ -42,9 +42,10 @@ it refuses, and an EWMA key expires at `ceil(period / 1000)` seconds while a sli
 entry drops inclusively at `now - period`. Both are implemented in process over a
 `Mutex`, behind a `Limiter` trait, because the behaviour under test is the window's
 arithmetic and the wiring, not the transport to a shared store. A store error is
-fail-closed: the event is answered `rate-limited: slow down` with no backoff, which is
-what the capture's catch does. A later job that wants a shared store implements
-`Limiter`; nothing in the handlers changes.
+fail-closed: the event is answered `error: rate limiter unavailable` with no backoff,
+matching the capture (`src/handlers/event-message-handler.ts:136-144`) so clients do not
+back off as if rate-limited for an outage on the relay's side. A later job that wants a
+shared store implements `Limiter`; nothing in the handlers changes.
 
 `RateLimits` keeps the four levels (`connection`, `message`, `event`, `invite`) and
 their whitelists, and `Limiter` is injectable so the failure path is exercised rather
@@ -144,7 +145,7 @@ and would have given a flooding client O(store) work per message.
 Each of the four levels has a store of its own, so a flood of message keys cannot fill the
 store the event level uses.
 
-The map is capped at `MAX_STORE_KEYS` (65,536) per store, and a key that arrives when the
+The map is capped at 65,536 keys per store, and a key that arrives when the
 store is full and nothing has lapsed is **refused**, with its hit answered as limited. The
 earlier policy — displace an arbitrary key — was wrong: a client that mints keys could free
 a live key, its own or a third party's, and reset an exhausted window (measured on this
@@ -153,14 +154,24 @@ Refusal yields `limited`, which is precisely the outcome a flooding client is tr
 escape, so it is strictly safer; the cost is that a brand-new key is limited while the
 store is full.
 
+**Amended by #1189** (ADR 0029, D27–D30): the ceiling is per prefix per store from here on.
+A key is refused only when its own address network holds `MAX_KEYS_PER_PREFIX` live keys —
+a `/64` for an IPv6 address, a `/24` for an IPv4 one, the embedded `/24` for a v4-mapped
+address, and the whole key where the key's leading segment is not an address — and the
+store tracks at most `MAX_PREFIXES` live prefixes. Refuse-rather-displace stands; nothing
+else below moves except the arithmetic it spells out, which reads per prefix: a full sliding
+prefix is 65,536 × 720 entries, and a store's formal ceiling is that times the prefixes it
+tracks (`0029-rate-limiter-per-prefix-bound.md`).
+
 Two limits worth recording rather than discovering in production:
 
-- **The ceiling bounds keys, not bytes.** It is per store, and there are four stores. The
-  shipped EWMA strategy keeps one entry per key, so a full store holds `MAX_STORE_KEYS`
-  (65,536) entries and the whole limiter holds four times that. The sliding strategy keeps
-  one entry per hit instead — its 60-per-minute windows cap a key at 60 entries and its
-  hour window at 720 — so a full *sliding* store is 65,536 × 720 entries, about 1 GB, and
-  is reachable only at ~47 million accepted events.
+- **The ceiling bounds keys, not bytes, and it reads per prefix.** It is per prefix per
+  store, and there are four stores. The shipped EWMA strategy keeps one entry per key, so a
+  full *prefix* holds `MAX_KEYS_PER_PREFIX` (65,536) entries, and a full store is at most
+  `MAX_PREFIXES` prefixes × that many — the product ADR 0029, D30 bounds. The sliding
+  strategy keeps one entry per hit instead — its 60-per-minute windows cap a key at 60
+  entries and its hour window at 720 — so a full *sliding* prefix is 65,536 × 720 entries,
+  about 1 GB, and is reachable only at ~47 million accepted events in one prefix.
 - **A full level is closed to new keys until entries lapse, and the four levels are not
   alike.** A store fills at 65,536 keys (measured); how many *clients* that is, and how long
   the closure lasts, follow from the windows the key is built with
@@ -170,7 +181,7 @@ Two limits worth recording rather than discovering in production:
   | --- | --- | --- | --- |
   | connection | 2 — `{address}:connection:{period}`, windows 1 s and 60 s | 32,768 addresses | ≤ 61 s |
   | event | **1 to 7** — one 60 s key per kind window the event matches, plus the global hour key | **9,400–65,536 authors** (see below) | **depends on the kind** (see below) |
-  | message | 1 — `{address}:message:60000` | 65,536 addresses | ≤ 61 s |
+  | message | **1 to 8** — one `{address}:message:{type}:{period}` per class (seven reachable types plus `OTHER`) | **8,192–65,536 addresses** | ≤ 61 s |
   | invite | 1 — `{pubkey}:invites:3600000` | 65,536 pubkeys | **≤ 1 h + 1 s** |
 
   Each cell is window **+ up to one sweep interval**, not the window alone: a lapsed key is
@@ -204,6 +215,23 @@ Two limits worth recording rather than discovering in production:
   logs that at `debug`, so a deployment that wants to see it must run with `debug` enabled;
   one that wants the limiter must set a key.
 
+## The message limiter keys by the frame's type
+
+The message level keys one bucket per address **per frame class** per period, at
+`{address}:message:{type}:{period}` — for example `192.0.2.1:message:REQ:60000` for a REQ
+under the shipped 60 s window. The class is read from the raw frame before decoding, the way
+the capture does it (`src/adapters/web-socket-adapter.ts:278-284`): the first 32 bytes,
+rounded down to a UTF-8 boundary, matched against `/^\s*\[\s*"([A-Za-z-]{1,8})"/` and
+upper-cased, then checked against the closed set
+`REQ, EVENT, COUNT, CLOSE, AUTH, NEG-OPEN, NEG-MSG, NEG-CLOSE`, with `OTHER` for everything
+unrecognised — one shared bucket, so a client cannot rotate invented types (`["AAAA"]`,
+`["BBBB"]`, …) to keep every bucket empty. `NEG-CLOSE` is named in the set but its nine
+characters exceed the eight-character bound, so a frame carrying it lands in `OTHER`; the
+variant exists to name the capture's set, not to be reachable through this parser. The
+earlier one-key-per-address shape (`{address}:message:60000`) was a port gap, not a decision
+against the capture: under it an EVENT burst spent the REQ budget and vice versa, refusing
+mixed traffic the capture allowed.
+
 ## The accept loop lives in the relay, and serving cannot fail
 
 Spec R1 says the acceptor hands the accepted socket to the relay; this job hands the
@@ -224,10 +252,13 @@ included — cannot inherit the operator's deadline by accident.
 ## A strategy is a type, and its signature is `(event, context)`
 
 The capture's `IEventStrategy.execute(event, sink)` becomes
-`EventStrategy::execute(&self, event: &Event, context: &HandlerContext)`: a strategy
+`EventStrategy::execute(&self, event: &Arc<Event>, context: &HandlerContext)`: a strategy
 writes through the context's sink and needs the context's stores, settings and clock
 (the default arm calls `EventRepository::create` and the broadcast hub, neither of which a
-bare sink carries). Every arm — the filled `DefaultStrategy` and the fourteen stubs — is a
+bare sink carries). The event is the handler's one shared `Arc` — built once, after the
+gates, before the strategy runs — so an arm hands it to the live fan-out without cloning
+the payload (ADR 0034, D48; job 078 changed the parameter from `&Event`). Every arm — the
+filled `DefaultStrategy` and the fourteen stubs — is a
 zero-sized type implementing the trait, so job 009 changes a body rather than choosing
 between two shapes.
 
@@ -272,12 +303,17 @@ regenerated by `tests/capture/gen-ts-cases.mjs` from the capture tree.
 exemptions with a reason and the job that owns them (`processNip05Metadata`, the
 admission cache, admission fee schedules, the process-level shutdown deadline).
 
-## NIP-43 `info.self` — hex only
+## NIP-43 `info.self` — hex only for the invite mint
 
-The capture accepts a hex pubkey or an `npub` in `info.self`; the port accepts hex and
-refuses an `npub` with a log line, because the port's decoder has no bech32 and a
-mistyped identity must not mint invite codes. Job 010 (NIP-05/bech32 surface) can widen
-it.
+The capture accepts a hex pubkey or an `npub` in `info.self`; the port's **invite mint**
+(`subscribe.rs`) accepts hex and refuses an `npub` with a log line, because a mistyped
+identity must not mint invite codes.
+
+`nip43.publishMembershipList` reads the same setting through the capture's full rule
+(`nip43_membership::relay_self`): a matching hex or decodable `npub` publishes, a differing
+one refuses with the mismatch line, a malformed `npub1…` refuses, and any other string is
+treated as unset. `nostream_core::nip19` carries the decoder and its inverse; the mint keeps
+its hex-only rule deliberately (job 053).
 
 ## WoT distance is unavailable, so adaptive PoW charges in full
 

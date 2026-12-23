@@ -81,9 +81,10 @@ route.
 
 ### D4 — `/moderation/stats` returns the full shape with empty aggregates
 
-`topPublishingPubkeys: []`, `topClientIps: []` and `rateLimitHits: {pubkeys: [], ips: []}`,
-with the query validation and its `400` message intact (`windowHours` in `[1, 720]`, default
-168; `limit` default 20). The capture aggregates over Postgres and Redis
+`aggregatesAvailable: false`, `topPublishingPubkeys: []`, `topClientIps: []` and
+`rateLimitHits: {pubkeys: [], ips: []}`, with the query validation and its `400` message intact
+(`windowHours` in `[1, 720]`, default 168; `limit` default 20), so the console renders an
+unmeasured notice instead of empty-window counts. The capture aggregates over Postgres and Redis
 (`src/utils/admin-moderation-stats.ts:52-80`); `EventRepository` has `count_by_filters` and no
 grouped aggregation, and there is no hit counter. Adding either belongs with the store's
 query surface, not with a route.
@@ -147,10 +148,9 @@ The capture's `createSettings()`/`loadMergedSettings()` re-reads the files on ev
 correct after a `PATCH` with no shared mutable cache to invalidate. Writes go through the new
 `nostream_config::store` module — save-with-backup, list, restore, the defaults filter and the
 settings-audit append — which is the only place in the tree that writes a settings file.
-Applying a hot reload to a running subsystem from a PATCH is out of scope: the relay has no
-reload seam, and the `reload` class the console prints (`restart-required` for `workers.`,
-`payments`, `network.`, else `hot-reload`, Value 15) is reported faithfully rather than acted
-on.
+Applying a hot reload to a running subsystem from a PATCH is out of scope: the relay reads
+settings only at start and has no reload seam, so the `reload` class the console and write
+routes report is `restart-required` for every path until runtime reload is implemented.
 
 ### D9 — The admin audit log is its own JSONL file
 
@@ -232,7 +232,7 @@ live rather than a dead branch.
 The first cut kept a private `HashMap<key, VecDeque<instant>>` in `AdminState`. It was wrong in
 three ways the shared type cannot be: it recorded refused hits (EWMA stores the new rate before
 the verdict, the sliding window records only allowed ones), it never evicted a key (the shared
-store caps at `MAX_STORE_KEYS` = 65,536 and sweeps on admit), and it hard-coded one strategy while
+store caps its keys and sweeps on admit), and it hard-coded one strategy while
 the capture selects one from settings. **The lesson is the shared type**: the two strategies
 exist behind one trait, and what confines the rule is the concrete `RateLimiter` that
 `from_settings` builds — the trait alone admits any implementor (the test double implements it),
@@ -245,6 +245,13 @@ SlidingWindowRateLimiter`; no lens asked for it to be ported). The operator rule
 EWMA as the default ("I don't think we need to port the sliding-window, the EWMA is superior"),
 with the settings switch keeping the sliding window selectable, as the capture's factory offers
 both. This is his decision, recorded as his.
+
+**Amended by #1190 — the slot's type, and the error arm.** The slot now holds
+`Arc<dyn nostream_relay::limits::Limiter>` and takes an injected limiter through
+`AdminStateConfig.limiter`, so a test can drive a store whose `hit` errors, and a limiter error
+refuses the request instead of answering it (ADR 0027, D21–D23). Production still passes
+`None`, so `from_settings` builds exactly what this record describes; the strategy switch and
+the refusal rule below are untouched.
 
 The refusal rule follows the capture's limiter, not the sliding window's: a refused hit **does**
 advance the rate, and a key past `ceil(period / 1000)` s starts fresh. `tests/rate_limit.rs`
@@ -264,11 +271,46 @@ is cheap.
 `crates/nostreamd/tests/admin_http.rs` proves the point on the real binary: a `GET /admin/session`
 answers while a login verification is still in flight.
 
+**Amended by #1188 — the wait is bounded, and the override is still first.** A login may wait at
+most `LOGIN_VERIFICATION_WAIT` (3 s) for a permit before it is refused
+`503 {"error":"Service unavailable"}` (ADR 0028, D24–D25); the pool size, the scrypt parameters
+and the permit's cover over the verification are unchanged, and the `ADMIN_PASSWORD` byte
+compare still runs before the pool is consulted. ADR 0028 D26 adds the verifier seam the bound's
+oracle drives, with production passing `None`. Everything above still holds.
+
 ### D16 — The admin audit log appends, and compacts over the cap
 
-`append_audit` is `OpenOptions::append` and one `write` per request; the 2,000-entry cap is kept
-by a compaction that runs once per `AUDIT_COMPACT_EVERY` (2,000) appends, reading once and
-renaming a fresh file into place.
+`append_audit` is `OpenOptions::append` and one `write` per request; the 2,000-entry cap is kept by
+a compaction that runs when an append brings the file to `MAX_AUDIT_ENTRIES + AUDIT_COMPACT_EVERY`
+(4,000) entries, reading once and renaming a fresh file of the newest 2,000 into place, so while
+compactions succeed the file holds at most 4,000 entries. The count is the file's, not the
+process's: a process's first append reads the file to count it, and a later append trusts that count
+only while the file is still the length this process left it, so the file an earlier process left
+and the lines another writer appended are counted, not missed. A rewrite to exactly that length is
+not noticed until the next compaction reads the file. A compaction that fails is logged and the next
+append retries it, and the entry already written is still reported as written; while it keeps
+failing the file keeps growing. The append counts and compacts only a regular file, so it never
+reads a pipe at the path; the count and the compaction reopen the path, so they assume nothing
+replaces the file while an append runs. A line that is not JSON, one cut mid-character included, is
+skipped by the count and dropped by the compaction, and an append whose count reads a file ending
+partway through a line writes a newline first, so the entry stays a line of its own.
+
+The file's permission bits are owner read and write only (`0600`), whatever the umask. The append
+opens it with that creation mode and, before writing, sets a regular file found with any other
+permission bits to `0600` through the descriptor it opened, so each append also costs one `fstat`. A
+file it cannot narrow (another account owns it) gets no entry, and the caller warns as for any other
+audit write error. Only a regular file is narrowed, so a link to `/dev/null` keeps its mode. The
+compaction writes a staging file of its own, `.admin-audit.<pid>.<n>.tmp` (the pid and a per-process
+counter, as `nostream_config::store` names the settings file's), created exclusively and narrowed
+the same way before writing, because the rename gives the log the staging file's mode. It opens that
+file before it reads the log, so a retry in a directory that refuses the staging file skips the
+compaction's read; a count after a restart or a change of length still reads the file once. The
+compaction parses the file from its end and stops one entry past the cap, so it holds no more than
+that many parsed entries in memory however long the file has grown. A name already on disk is
+another compaction's, so it is stepped over, never truncated, rewritten or removed, and
+`AUDIT_STAGING_ATTEMPTS` (5) taken names fail the compaction; any other error fails it at once. A
+staging file an interrupted compaction left is not removed, except `admin-audit.jsonl.compact`, the
+one name earlier builds shared, which a successful compaction removes.
 
 The first cut read, parsed and rewrote the whole file under a mutex on every call — and an
 unauthenticated `POST /logout` reaches it, so any caller could drive a full-file read and rewrite.
@@ -320,7 +362,7 @@ a schema change. Each name is `mcp.` plus the tool's own name: the tool name is 
 **One name per tool, not one `mcp.tool_call` with the tool in `detail`.** The console's trust page
 renders `entry.action` verbatim (`resources/admin/assets/admin-trust.js:93`), so the action column
 is the only place an operator reads *which* surface did what without opening the entry: a single
-`mcp.tool_call` would print the same words for four different operations and push the distinction
+`mcp.tool_call` would print the same words for every tool and push the distinction
 into a field the page does not show. The cost is one more line in this record; the alternative
 costs the column its meaning.
 
@@ -345,9 +387,10 @@ composed independently of the relay path's at `crates/nostreamd/src/main.rs:187`
 same-`Arc` rule covers for the console and not for this mode. Wiring the store means wiring the
 two sites in one change; until then neither process opens an LMDB directory, so ADR 0012 D9's
 second-writer hazard cannot arise. The two modes are alternatives, and running both against one
-directory is outside ADR 0012 D9 — `admin-audit.jsonl` (whose compaction is a read, a write and a
-rename on a shared staging path, `crates/nostream-admin/src/state.rs:715-733`) and the settings
-write both assume one writer per configuration.
+directory is outside ADR 0012 D9 — `admin-audit.jsonl` (whose compaction reads the file and
+renames a rewritten copy over it, so an entry another process appends in between is lost:
+`compact_audit` in `crates/nostream-admin/src/state.rs`) and the settings write both assume one
+writer per configuration.
 
 **The one artifact the two modes do share, and why it is not the hazard.** The MCP mode's
 `relay_status` reads `<config>/relay-status.json`, which the daemon rewrites every 5 s

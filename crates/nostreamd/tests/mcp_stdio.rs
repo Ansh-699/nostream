@@ -22,6 +22,7 @@
 //! | `an_inherited_descriptor_authenticates` | a document delivered on descriptor 3 answers `tools/list` and a read, with nothing on the command line or in the environment |
 //! | `a_caller_chosen_name_cannot_size_or_forge_the_log` | the one arm reached before any credential cuts and escapes the caller's name, so the log cannot be sized or forged by it |
 //! | `relay_status_reads_the_published_document` | a separate process answers `null` for a fact it cannot know, then the numbers a written document carries |
+//! | `a_debug_log_never_leaks_a_settings_token` | `--log-level debug` or `RUST_LOG` naming `rmcp` cannot put a `settings_set` bot token on stderr (D20) |
 //!
 //! The dialogue is hand-written JSON-RPC over the child's pipes: this target proves a property
 //! of the process, so it spawns the binary the way an MCP client does.
@@ -131,17 +132,29 @@ impl Prepared {
     /// The mode's arguments for a dialogue: the config dir, the log level, the mode flag and the
     /// token file.
     fn arguments(&self, extra: &[String]) -> Vec<String> {
+        self.arguments_at_level(Some("info"), extra)
+    }
+
+    /// The same arguments at a chosen `--log-level`: the leak case replaces the default
+    /// `info` rather than appending a second `--log-level`, which the flag's single value
+    /// would reject. `None` omits the flag entirely, so `RUST_LOG` alone raises the level
+    /// the way the operator's own environment does.
+    fn arguments_at_level(&self, level: Option<&str>, extra: &[String]) -> Vec<String> {
         let mut arguments = vec![
             "--config-dir".to_owned(),
             self.config_dir.display().to_string(),
-            "--log-level".to_owned(),
-            "info".to_owned(),
+        ];
+        if let Some(level) = level {
+            arguments.push("--log-level".to_owned());
+            arguments.push(level.to_owned());
+        }
+        arguments.extend([
             "--data-dir".to_owned(),
             self.data_dir.display().to_string(),
             "--mcp-stdio".to_owned(),
             "--admin-token-file".to_owned(),
             self.token.display().to_string(),
-        ];
+        ]);
         arguments.extend_from_slice(extra);
         arguments
     }
@@ -175,6 +188,19 @@ impl Daemon {
     fn start(prepared: &Prepared, extra: &[String]) -> Self {
         let mut command = base_command();
         command.args(prepared.arguments(extra));
+        Self::spawn(command)
+    }
+
+    /// The same, at a chosen `--log-level` and `RUST_LOG` — the leak's two entry points.
+    /// `LOG_LEVEL` is removed so a stray environment value cannot shadow the `RUST_LOG`
+    /// arm this spawn is meant to exercise.
+    fn start_at_level(prepared: &Prepared, level: Option<&str>, rust_log: Option<&str>) -> Self {
+        let mut command = base_command();
+        command.args(prepared.arguments_at_level(level, &[]));
+        command.env_remove("LOG_LEVEL");
+        if let Some(rust_log) = rust_log {
+            command.env("RUST_LOG", rust_log);
+        }
         Self::spawn(command)
     }
 
@@ -540,8 +566,8 @@ async fn the_store_backed_tools_read_the_opened_store() {
     assert!(outcome.status.success(), "{}", outcome.stderr);
 }
 
-/// The two write tools reach the opened store: a delete of an id it does not hold is answered
-/// `not_found` by the store, rather than by an unwired bundle's error.
+/// The two write tools reach the opened store: a miss on `delete_event` or `reports_action` is
+/// answered `not_found` by the store, rather than by an unwired bundle's error.
 #[tokio::test]
 async fn the_write_tools_reach_the_opened_store() {
     let prepared = Prepared::new();
@@ -567,8 +593,8 @@ async fn the_write_tools_reach_the_opened_store() {
     assert_eq!(acted["result"]["isError"], false, "{acted}");
     assert_eq!(
         acted["result"]["structuredContent"],
-        json!({ "reports": [], "changed": 0 }),
-        "an id no report names flips nothing and answers the empty rows: {acted}"
+        json!({ "outcome": "not_found", "reports": [], "changed": 0 }),
+        "an id no report names flips nothing and answers not_found: {acted}"
     );
     assert!(outcome.status.success(), "{}", outcome.stderr);
 }
@@ -599,7 +625,11 @@ async fn the_store_family_tools_write_through_to_the_opened_store() {
     // The empty store's own answers, not merely "some error that is not the stub": a tool that lost its
     // store would answer `tool not found` or a wiring error and fail on the payload as well as on isError.
     for (tool, response, expected) in [
-        ("invoices_list", &listed, json!({ "invoices": [] })),
+        (
+            "invoices_list",
+            &listed,
+            json!({ "invoices": [], "truncated": false }),
+        ),
         ("invoices_get", &invoice, json!({ "invoice": null })),
         ("reports_list", &queue, json!({ "reports": [] })),
     ] {
@@ -783,6 +813,40 @@ async fn a_fifo_token_file_refuses_to_start() {
     assert!(stderr.contains("not a regular file"), "{stderr}");
 }
 
+/// A token path carrying a newline is operator text: the refusal names it escaped, so the
+/// daemon's setup failure is one stderr line (#1453).
+#[tokio::test]
+async fn a_newline_bearing_token_path_refuses_on_one_line() {
+    let prepared = Prepared::new();
+    let path = prepared.token.with_file_name("tok\nen");
+    let arguments = vec![
+        "--config-dir".to_owned(),
+        prepared.config_dir.display().to_string(),
+        "--mcp-stdio".to_owned(),
+        "--admin-token-file".to_owned(),
+        path.display().to_string(),
+    ];
+    let (code, stderr) = refusal(&arguments, &[]).await;
+
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+    let line = stderr.lines().next().expect("one line");
+    assert!(
+        line.contains("daemon setup failed: the admin token file "),
+        "{line:?}"
+    );
+    assert!(line.contains("tok\\nen"), "{line:?}");
+    assert!(line.contains("could not be read"), "{line:?}");
+    assert!(
+        !line.chars().any(char::is_control),
+        "no raw control character: {line:?}"
+    );
+    assert!(
+        !line.contains("tok\\\\nen"),
+        "the escape is not doubled: {line:?}"
+    );
+}
+
 #[tokio::test]
 async fn the_mode_needs_one_credential_flag() {
     let prepared = Prepared::new();
@@ -954,6 +1018,70 @@ async fn a_caller_chosen_name_cannot_size_or_forge_the_log() {
         "every log line is a line, not a payload: {:?}",
         outcome.stderr.lines().max_by_key(|line| line.len())
     );
+}
+
+/// The DEBUG log cannot carry a settings token: `rmcp` logs the whole request as one Debug
+/// field (`?request`, `rmcp-3.11.0/src/service.rs:1628`), so a `settings_set` carrying a
+/// `botToken` would land the token on stderr — and in stdio mode stderr is the operator's
+/// log. Three entry points to DEBUG each get their own spawn: the `--log-level debug`
+/// flag with `RUST_LOG=rmcp=debug` on top of it, `RUST_LOG=rmcp=debug` alone, and
+/// `RUST_LOG=rmcp::service=debug` alone — the last one because a more specific directive
+/// would outrank an `rmcp=info` directive, and the cap has to win anyway (D20). The INFO
+/// banner still renders on the flag spawn: the cap drops `rmcp`'s DEBUG, not this mode's
+/// own INFO lines.
+#[tokio::test]
+async fn a_debug_log_never_leaks_a_settings_token() {
+    let prepared = Prepared::new();
+    let mut daemon = Daemon::start_at_level(&prepared, Some("debug"), Some("rmcp=debug"));
+    daemon.initialize().await;
+    let set = daemon
+        .call(
+            "settings_set",
+            json!({
+                "path": "admin.notifications.targets",
+                "value": [{ "id": "tg-ops", "type": "telegram", "enabled": true,
+                            "botToken": "tg-bot-token-value", "chatId": "-100200" }]
+            }),
+        )
+        .await;
+    let outcome = daemon.finish().await;
+    assert_eq!(set["result"]["isError"], false, "{}", set);
+    assert!(
+        !outcome.stderr.contains("tg-bot-token-value"),
+        "--log-level debug + RUST_LOG=rmcp=debug leaked the token: {}",
+        outcome.stderr
+    );
+    assert!(
+        outcome
+            .stderr
+            .lines()
+            .any(|line| line.contains("mcp server on stdio")),
+        "the INFO banner survives the cap: {}",
+        outcome.stderr
+    );
+
+    for rust_log in ["rmcp=debug", "rmcp::service=debug"] {
+        let prepared = Prepared::new();
+        let mut daemon = Daemon::start_at_level(&prepared, None, Some(rust_log));
+        daemon.initialize().await;
+        let set = daemon
+            .call(
+                "settings_set",
+                json!({
+                    "path": "admin.notifications.targets",
+                    "value": [{ "id": "tg-ops", "type": "telegram", "enabled": true,
+                                "botToken": "tg-bot-token-value", "chatId": "-100200" }]
+                }),
+            )
+            .await;
+        let outcome = daemon.finish().await;
+        assert_eq!(set["result"]["isError"], false, "{}", set);
+        assert!(
+            !outcome.stderr.contains("tg-bot-token-value"),
+            "RUST_LOG={rust_log} leaked the token: {}",
+            outcome.stderr
+        );
+    }
 }
 
 /// The clock reading the status document's `generatedAt` carries, formatted by the crate that

@@ -78,25 +78,25 @@
           <section class="dashboard-section">
             <h2 class="section-title">Health</h2>
             <div class="row g-2">
-              <div class="col-6 col-md-3">
+              <div class="col-6 col-md-4" data-health-card>
                 <div class="metric-card h-100" data-metric="sys">
                   <p class="metric-label"><span class="module-code">SYS</span> System</p>
                   <p id="metric-status" class="metric-value status-no-data mb-0"><span class="status-led" aria-hidden="true"></span>Pending</p>
                 </div>
               </div>
-              <div class="col-6 col-md-3">
+              <div class="col-6 col-md-4" data-health-card>
                 <div class="metric-card h-100" data-metric="prom">
                   <p class="metric-label"><span class="module-code">PROM</span> Prometheus</p>
                   <p id="metric-prometheus" class="metric-value status-no-data mb-0"><span class="status-led" aria-hidden="true"></span>Pending</p>
                 </div>
               </div>
-              <div class="col-6 col-md-3">
+              <div class="col-6 col-md-4" data-health-card>
                 <div class="metric-card h-100" data-metric="db">
                   <p class="metric-label"><span class="module-code">DB</span> Database</p>
                   <p id="metric-database" class="metric-value status-no-data mb-0"><span class="status-led" aria-hidden="true"></span>Pending</p>
                 </div>
               </div>
-              <div class="col-6 col-md-3">
+              <div id="metric-redis-card" class="col-6 col-md-3 d-none" data-health-card>
                 <div class="metric-card h-100" data-metric="redis">
                   <p class="metric-label"><span class="module-code">RDS</span> Redis</p>
                   <p id="metric-redis" class="metric-value status-no-data mb-0"><span class="status-led" aria-hidden="true"></span>Pending</p>
@@ -232,7 +232,7 @@
               <button id="network-health-run-button" type="button" class="btn btn-console btn-sm" title="Run NIP-66 probe now">Run probe now</button>
             </div>
             <p id="network-health-sync" class="sync-line mb-3"><span class="prompt-char">&gt;</span> probes: waiting for snapshot…</p>
-            <div id="network-health-empty" class="panel-card admin-muted small">No external probe results yet. Enable NIP-66 relay monitoring to populate this panel.</div>
+            <div id="network-health-empty" class="panel-card admin-muted small">No external probe results yet.</div>
             <div id="network-health-timeline-wrap" class="mb-3 d-none">
               <p class="metric-label mb-2"><span class="module-code">HIST</span> Recent probe runs</p>
               <div id="network-health-timeline" class="network-health-timeline" role="list" aria-label="Recent probe runs"></div>
@@ -314,7 +314,7 @@
 
           <section class="dashboard-section">
             <h2 class="section-title">Storage counts</h2>
-            <p class="admin-muted small mb-2">Per-kind counts use NIP-45-style filters (comma-separated kinds, optional since/until unix seconds).</p>
+            <p class="admin-muted small mb-2">Per-kind counts use NIP-45-style filters (comma-separated kinds; since/until unix seconds default to the last 24 h when omitted).</p>
             <div class="d-flex flex-wrap gap-2 mb-3 align-items-end">
               <div class="flex-grow-1">
                 <label class="form-label field-label small mb-1" for="ops-storage-kinds">Kinds</label>
@@ -338,10 +338,11 @@
                   <tr>
                     <th scope="col">Kinds</th>
                     <th scope="col">Count</th>
+                    <th scope="col">Window</th>
                   </tr>
                 </thead>
                 <tbody id="ops-storage-body">
-                  <tr><td colspan="2" class="admin-muted small">Run a query to load counts.</td></tr>
+                  <tr><td colspan="3" class="admin-muted small">Run a query to load counts.</td></tr>
                 </tbody>
               </table>
             </div>

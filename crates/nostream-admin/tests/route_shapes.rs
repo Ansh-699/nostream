@@ -143,6 +143,9 @@ async fn get_settings_answers_the_settings() {
     assert_eq!(response.status, 200);
     assert_json(&response);
     assert_keys(&response, &["settings"]);
+    // Value 52 keeps a key only when the shipped defaults carry it; `nip05.proxy` is now one
+    // of them (job 052), so the admin view exposes it.
+    assert_eq!(response.json()["settings"]["nip05"]["proxy"], "disabled");
 }
 
 #[tokio::test]
@@ -195,7 +198,7 @@ async fn patch_settings_answers_the_single_change() {
     assert_eq!(response.status, 200, "{}", response.text());
     assert_json(&response);
     assert_keys(&response, &["ok", "path", "value", "reload"]);
-    assert_eq!(response.json()["reload"], "hot-reload");
+    assert_eq!(response.json()["reload"], "restart-required");
 }
 
 #[tokio::test]
@@ -403,6 +406,7 @@ async fn get_moderation_stats_answers_the_summary() {
         &[
             "windowHours",
             "since",
+            "aggregatesAvailable",
             "topPublishingPubkeys",
             "topClientIps",
             "rateLimitHits",

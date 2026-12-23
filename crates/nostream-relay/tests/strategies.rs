@@ -1,6 +1,7 @@
 //! The fourteen event strategies, one test per case of the capture's fourteen spec files.
 //!
-//! Each test drives its arm directly — `<arm>::…Strategy.execute(&event, &context)` over a
+//! Each test drives its arm directly — `<arm>::…Strategy.execute(...)`, handed the event's
+//! one `Arc` by [`shared`] — over a
 //! [`Fixture`] whose sink is a [`FrameSink::channel`], so the frames it sent are readable — and
 //! asserts an observable: the frames in order, the broadcast hub, or a recorded interaction with
 //! its argument. No test opens a socket and no test needs a database.
@@ -22,6 +23,7 @@ use nostream_core::event::{EventId, Pubkey, Signature};
 use nostream_core::messages::{CommandResult, RelayMessage};
 use nostream_core::nip42::Nip42Session;
 use nostream_core::{Event, Kind, SettingsPubkey};
+use nostream_relay::PublishedEvent;
 use nostream_relay::connection::Connection;
 use nostream_relay::error::RelayError;
 use nostream_relay::handlers::HandlerContext;
@@ -98,6 +100,40 @@ fn keys() -> RelayKeySource {
     RelayKeySource::from_values(None, None)
 }
 
+/// A key source that can sign the published membership list.
+fn publishing_keys() -> RelayKeySource {
+    RelayKeySource::from_values(Some("01".repeat(32)), None)
+}
+
+fn publishing_socket(fixture: &Fixture) -> (HandlerContext, mpsc::UnboundedReceiver<String>) {
+    let (sink, frames) = FrameSink::channel(64 * 1024, None);
+    let connection = Arc::new(Connection::new(
+        "127.0.0.1".to_owned(),
+        Nip42Session::with_challenge("challenge", 0),
+        Arc::new(nostream_relay::metrics::RelayMetrics::default()),
+    ));
+
+    (
+        fixture.context(clock(), publishing_keys(), connection, sink),
+        frames,
+    )
+}
+
+fn publishing_authenticated_socket(
+    fixture: &Fixture,
+    pubkey: Pubkey,
+) -> (HandlerContext, mpsc::UnboundedReceiver<String>) {
+    let (context, frames) = publishing_socket(fixture);
+
+    context.connection.authenticate(
+        pubkey,
+        EventId::from_byte_array([0x09; 32]),
+        context.now_secs(),
+    );
+
+    (context, frames)
+}
+
 /// A context whose sink a test can read, with its frames.
 fn socket(fixture: &Fixture) -> (HandlerContext, mpsc::UnboundedReceiver<String>) {
     let (sink, frames) = FrameSink::channel(64 * 1024, None);
@@ -137,6 +173,11 @@ fn frames(receiver: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
     queued
 }
 
+/// The handler's shared event, as the strategy trait takes it: these tests hold an owned one.
+fn shared(event: &Event) -> Arc<Event> {
+    Arc::new(event.clone())
+}
+
 /// The `OK` frame `HandlerContext::send_ok` renders, through the same encoder.
 fn ok_frame(event: &Event, accepted: bool, message: &str) -> String {
     RelayMessage::Ok(CommandResult {
@@ -149,14 +190,28 @@ fn ok_frame(event: &Event, accepted: bool, message: &str) -> String {
 }
 
 /// The event the hub queued, if any.
-fn broadcast(hub: &mut broadcast::Receiver<Arc<Event>>) -> Option<Event> {
-    hub.try_recv().ok().map(|event| (*event).clone())
+fn broadcast(hub: &mut broadcast::Receiver<Arc<PublishedEvent>>) -> Option<Event> {
+    hub.try_recv()
+        .ok()
+        .map(|published| published.event().clone())
 }
 
 /// Settings with NIP-43 enabled.
 fn nip43_on() -> Settings {
     let mut settings = settings();
     settings.nip43 = Some(nip43_settings());
+
+    settings
+}
+
+/// Settings with NIP-43 on and the membership list published after a change.
+fn nip43_publishing() -> Settings {
+    let mut settings = nip43_on();
+    settings
+        .nip43
+        .as_mut()
+        .expect("nip43_on sets the block")
+        .publish_membership_list = Some(true);
 
     settings
 }
@@ -207,7 +262,10 @@ async fn contact_list_upserts_the_event() {
     let context = fixture.anonymous_context(clock(), keys());
     let event = contact_list_event();
 
-    ContactListStrategy.execute(&event, &context).await.unwrap();
+    ContactListStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.events.events(), vec![event.clone()]);
     assert_eq!(
@@ -222,7 +280,7 @@ async fn contact_list_updates_the_wot_graph_with_the_p_tagged_pubkeys_when_newly
     let context = fixture.anonymous_context(clock(), keys());
 
     ContactListStrategy
-        .execute(&contact_list_event(), &context)
+        .execute(&shared(&contact_list_event()), &context)
         .await
         .unwrap();
 
@@ -239,7 +297,10 @@ async fn contact_list_broadcasts_the_event_when_newly_stored() {
     let mut hub = hub_receiver(&fixture.hub);
     let event = contact_list_event();
 
-    ContactListStrategy.execute(&event, &context).await.unwrap();
+    ContactListStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
     assert_eq!(broadcast(&mut hub), Some(event));
@@ -254,7 +315,10 @@ async fn contact_list_does_not_broadcast_or_update_the_wot_graph_when_the_event_
     let (context, mut sink) = socket(&fixture);
     let mut hub = hub_receiver(&fixture.hub);
 
-    ContactListStrategy.execute(&event, &context).await.unwrap();
+    ContactListStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -272,7 +336,10 @@ async fn contact_list_does_not_fail_the_event_when_the_wot_graph_update_fails() 
     let (context, mut sink) = socket(&fixture);
     let event = contact_list_event();
 
-    ContactListStrategy.execute(&event, &context).await.unwrap();
+    ContactListStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
     assert_eq!(fixture.wot.follow_updates().len(), 1);
@@ -287,7 +354,10 @@ async fn contact_list_emits_a_rejection_when_the_event_already_exists() {
     let mut hub = hub_receiver(&fixture.hub);
     let event = contact_list_event();
 
-    ContactListStrategy.execute(&event, &context).await.unwrap();
+    ContactListStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -307,7 +377,7 @@ async fn contact_list_returns_an_error_on_an_unexpected_upsert_failure() {
 
     let (context, mut sink) = socket(&fixture);
     let event = contact_list_event();
-    let outcome = ContactListStrategy.execute(&event, &context).await;
+    let outcome = ContactListStrategy.execute(&shared(&event), &context).await;
 
     assert!(matches!(outcome, Err(RelayError::Storage(_))));
     assert_eq!(frames(&mut sink), Vec::<String>::new());
@@ -346,7 +416,10 @@ async fn delete_creates_the_event() {
     let context = fixture.anonymous_context(clock(), keys());
     let event = delete_event();
 
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.events.events(), vec![event]);
 }
@@ -362,7 +435,10 @@ async fn delete_soft_deletes_the_events_its_e_tags_name() {
     let (context, mut sink) = socket(&fixture);
     let event = delete_event();
 
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         fixture.events.deletes(),
@@ -385,7 +461,10 @@ async fn delete_does_not_delete_when_there_are_no_e_tags() {
     let mut event = delete_event();
     event.tags = Vec::new();
 
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.events.deletes(), Vec::new());
     assert_eq!(fixture.events.events(), vec![event]);
@@ -398,7 +477,10 @@ async fn delete_broadcasts_the_event_when_created() {
     let mut hub = hub_receiver(&fixture.hub);
     let event = delete_event();
 
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
     assert_eq!(broadcast(&mut hub), Some(event));
@@ -413,7 +495,10 @@ async fn delete_does_not_broadcast_when_the_event_is_a_duplicate() {
     let (context, mut sink) = socket(&fixture);
     let mut hub = hub_receiver(&fixture.hub);
 
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -436,7 +521,7 @@ async fn delete_returns_an_error_when_the_create_fails() {
 
     let (context, mut sink) = socket(&fixture);
     let event = delete_event();
-    let outcome = DeleteStrategy.execute(&event, &context).await;
+    let outcome = DeleteStrategy.execute(&shared(&event), &context).await;
 
     assert!(matches!(outcome, Err(RelayError::Storage(_))));
     assert_eq!(fixture.events.deletes().len(), 1);
@@ -458,7 +543,10 @@ async fn delete_names_each_distinct_event_id_once() {
     let event = event(5, tags, "");
 
     let (context, mut sink) = socket(&fixture);
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         fixture.events.deletes(),
@@ -484,7 +572,10 @@ async fn delete_refuses_a_request_naming_too_many_event_ids() {
     let event = event(5, tags, "");
 
     let (context, mut sink) = socket(&fixture);
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.events.deletes(), Vec::new());
     assert_eq!(
@@ -510,7 +601,10 @@ async fn delete_admits_a_cap_sized_batch_of_event_ids() {
     let event = event(5, tags, "");
 
     let (context, mut sink) = socket(&fixture);
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     let expected: Vec<EventId> = (0..100)
         .map(|index| nth_id(index).parse().unwrap())
@@ -539,7 +633,10 @@ async fn delete_admits_a_cap_sized_batch_of_event_ids_with_repeats() {
     let event = event(5, tags, "");
 
     let (context, mut sink) = socket(&fixture);
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     let deletes = fixture.events.deletes();
     assert_eq!(deletes.len(), 1, "one call");
@@ -562,7 +659,10 @@ async fn delete_refusal_on_the_id_cap_skips_the_address_arm_too() {
     let event = event(5, tags, "");
 
     let (context, mut sink) = socket(&fixture);
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.events.deletes(), Vec::new());
     assert_eq!(fixture.events.address_deletes(), Vec::new());
@@ -612,7 +712,10 @@ async fn delete_soft_deletes_an_addressable_event_named_by_an_a_tag() {
     let (context, mut sink) = socket(&fixture);
     let event = address_delete_event(&format!("30023:{}:post-1", author()));
 
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         fixture.events.address_deletes(),
@@ -633,7 +736,10 @@ async fn delete_resolves_and_deletes_an_address_in_one_operation() {
     let (context, mut sink) = socket(&fixture);
     let event = address_delete_event(&format!("30023:{}:post-1", author()));
 
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         fixture.events.deletes(),
@@ -660,7 +766,10 @@ async fn delete_deletes_by_address_without_a_read() {
     let (context, mut sink) = socket(&fixture);
     let event = address_delete_event(&format!("30023:{}:post-1", author()));
 
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.events.live_events(), vec![event.clone()]);
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
@@ -677,7 +786,10 @@ async fn delete_ignores_an_a_tag_naming_another_authors_address() {
     let mut event = address_delete_event(&format!("30023:{}:post-1", author()));
     event.pubkey = Pubkey::from_byte_array([0x44; 32]);
 
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.events.address_deletes(), Vec::new());
     assert_eq!(fixture.events.deletes(), Vec::new());
@@ -694,7 +806,10 @@ async fn delete_leaves_an_addressable_event_newer_than_the_request() {
     let (context, mut sink) = socket(&fixture);
     let event = address_delete_event(&format!("30023:{}:post-1", author()));
 
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     // The bound travels with the delete, which is what makes it a compare-and-delete rather than
     // a list of ids chosen earlier.
@@ -721,7 +836,10 @@ async fn delete_matches_an_empty_d_identifier() {
         let (context, mut sink) = socket(&fixture);
         let event = address_delete_event(&address);
 
-        DeleteStrategy.execute(&event, &context).await.unwrap();
+        DeleteStrategy
+            .execute(&shared(&event), &context)
+            .await
+            .unwrap();
 
         assert_eq!(
             fixture.events.address_deletes(),
@@ -756,7 +874,10 @@ async fn delete_names_each_distinct_address_once() {
     let event = event(5, tags, "");
 
     let (context, mut sink) = socket(&fixture);
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         fixture.events.address_deletes(),
@@ -782,7 +903,10 @@ async fn delete_refuses_a_request_naming_too_many_addresses() {
     let event = event(5, tags, "");
 
     let (context, mut sink) = socket(&fixture);
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.events.address_deletes(), Vec::new());
     assert_eq!(
@@ -819,7 +943,10 @@ async fn delete_admits_a_cap_sized_batch_with_repeats() {
     let event = event(5, tags, "");
 
     let (context, mut sink) = socket(&fixture);
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         fixture.events.address_deletes().len(),
@@ -841,7 +968,10 @@ async fn delete_admits_a_cap_sized_batch() {
     let event = event(5, tags, "");
 
     let (context, mut sink) = socket(&fixture);
-    DeleteStrategy.execute(&event, &context).await.unwrap();
+    DeleteStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.events.address_deletes().len(), 100);
     assert_eq!(fixture.events.live_events(), vec![event.clone()]);
@@ -863,7 +993,7 @@ async fn dvm_job_request_creates_the_event() {
     let event = dvm_event();
 
     DvmJobRequestStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -877,7 +1007,7 @@ async fn dvm_job_request_records_a_job_when_the_event_is_new() {
     let event = dvm_event();
 
     DvmJobRequestStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -897,7 +1027,7 @@ async fn dvm_job_request_broadcasts_the_event_when_new() {
     let event = dvm_event();
 
     DvmJobRequestStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -915,7 +1045,7 @@ async fn dvm_job_request_does_not_broadcast_or_record_a_job_when_the_event_is_a_
     let mut hub = hub_receiver(&fixture.hub);
 
     DvmJobRequestStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -936,7 +1066,7 @@ async fn dvm_job_request_does_not_reject_the_event_when_job_recording_fails() {
     let event = dvm_event();
 
     DvmJobRequestStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -950,7 +1080,9 @@ async fn dvm_job_request_returns_an_error_when_the_create_fails() {
     fixture.events.fail_create(true);
 
     let context = fixture.anonymous_context(clock(), keys());
-    let outcome = DvmJobRequestStrategy.execute(&dvm_event(), &context).await;
+    let outcome = DvmJobRequestStrategy
+        .execute(&shared(&dvm_event()), &context)
+        .await;
 
     assert!(matches!(outcome, Err(RelayError::Storage(_))));
     assert_eq!(fixture.dvm.jobs().len(), 0);
@@ -967,7 +1099,10 @@ async fn ephemeral_sends_ok_and_broadcasts_without_storing() {
     let mut hub = hub_receiver(&fixture.hub);
     let event = event(20_000, Vec::new(), "relayed once");
 
-    EphemeralStrategy.execute(&event, &context).await.unwrap();
+    EphemeralStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
     assert_eq!(broadcast(&mut hub), Some(event));
@@ -989,7 +1124,10 @@ async fn gift_wrap_stores_a_valid_wrap() {
     let context = fixture.anonymous_context(clock(), keys());
     let event = gift_wrap_event();
 
-    GiftWrapStrategy.execute(&event, &context).await.unwrap();
+    GiftWrapStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.events.events(), vec![event]);
 }
@@ -1001,7 +1139,10 @@ async fn gift_wrap_sends_ok_and_broadcasts_when_new() {
     let mut hub = hub_receiver(&fixture.hub);
     let event = gift_wrap_event();
 
-    GiftWrapStrategy.execute(&event, &context).await.unwrap();
+    GiftWrapStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
     assert_eq!(broadcast(&mut hub), Some(event));
@@ -1016,7 +1157,10 @@ async fn gift_wrap_answers_duplicate_without_broadcasting() {
     let (context, mut sink) = socket(&fixture);
     let mut hub = hub_receiver(&fixture.hub);
 
-    GiftWrapStrategy.execute(&event, &context).await.unwrap();
+    GiftWrapStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1032,7 +1176,10 @@ async fn gift_wrap_refuses_a_wrap_without_a_p_tag() {
     let mut event = gift_wrap_event();
     event.tags = Vec::new();
 
-    GiftWrapStrategy.execute(&event, &context).await.unwrap();
+    GiftWrapStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1052,7 +1199,10 @@ async fn gift_wrap_refuses_multiple_p_tags() {
     let mut event = gift_wrap_event();
     event.tags = vec![tag(&["p", &hex(0xaa, 64)]), tag(&["p", &hex(0xbb, 64)])];
 
-    GiftWrapStrategy.execute(&event, &context).await.unwrap();
+    GiftWrapStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1072,7 +1222,10 @@ async fn gift_wrap_accepts_a_p_tag_with_a_relay_hint() {
     let mut event = gift_wrap_event();
     event.tags = vec![tag(&["p", &hex(0xaa, 64), "wss://inbox.example.com"])];
 
-    GiftWrapStrategy.execute(&event, &context).await.unwrap();
+    GiftWrapStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
     assert_eq!(fixture.events.events(), vec![event]);
@@ -1085,7 +1238,10 @@ async fn gift_wrap_refuses_empty_content() {
     let mut event = gift_wrap_event();
     event.content = String::new();
 
-    GiftWrapStrategy.execute(&event, &context).await.unwrap();
+    GiftWrapStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1105,7 +1261,10 @@ async fn gift_wrap_refuses_plain_text_content() {
     let mut event = gift_wrap_event();
     event.content = "this is not encrypted".to_owned();
 
-    GiftWrapStrategy.execute(&event, &context).await.unwrap();
+    GiftWrapStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1125,7 +1284,10 @@ async fn gift_wrap_refuses_a_hash_prefixed_content() {
     let mut event = gift_wrap_event();
     event.content = "#future-version-payload".to_owned();
 
-    GiftWrapStrategy.execute(&event, &context).await.unwrap();
+    GiftWrapStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1156,7 +1318,10 @@ async fn group_stores_a_valid_group_event() {
     let context = fixture.anonymous_context(clock(), keys());
     let event = group_event();
 
-    GroupStrategy.execute(&event, &context).await.unwrap();
+    GroupStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.events.events(), vec![event]);
 }
@@ -1168,7 +1333,10 @@ async fn group_sends_ok_and_broadcasts_when_new() {
     let mut hub = hub_receiver(&fixture.hub);
     let event = group_event();
 
-    GroupStrategy.execute(&event, &context).await.unwrap();
+    GroupStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
     assert_eq!(broadcast(&mut hub), Some(event));
@@ -1183,7 +1351,10 @@ async fn group_answers_duplicate_without_broadcasting() {
     let (context, mut sink) = socket(&fixture);
     let mut hub = hub_receiver(&fixture.hub);
 
-    GroupStrategy.execute(&event, &context).await.unwrap();
+    GroupStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1202,7 +1373,10 @@ async fn group_accepts_an_expiration_tag_alongside_the_h_tag() {
         tag(&["expiration", "9999999999"]),
     ];
 
-    GroupStrategy.execute(&event, &context).await.unwrap();
+    GroupStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
     assert_eq!(fixture.events.events(), vec![event]);
@@ -1215,7 +1389,10 @@ async fn group_refuses_a_missing_h_tag() {
     let mut event = group_event();
     event.tags = Vec::new();
 
-    GroupStrategy.execute(&event, &context).await.unwrap();
+    GroupStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1235,7 +1412,10 @@ async fn group_refuses_a_non_h_tag() {
     let mut event = group_event();
     event.tags = vec![tag(&["p", &hex(0xaa, 64)])];
 
-    GroupStrategy.execute(&event, &context).await.unwrap();
+    GroupStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1255,7 +1435,10 @@ async fn group_refuses_two_h_tags() {
     let mut event = group_event();
     event.tags = vec![tag(&["h", &hex(0xaa, 64)]), tag(&["h", &hex(0xbb, 64)])];
 
-    GroupStrategy.execute(&event, &context).await.unwrap();
+    GroupStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1275,7 +1458,10 @@ async fn group_refuses_a_short_group_id() {
     let mut event = group_event();
     event.tags = vec![tag(&["h", &"a".repeat(63)])];
 
-    GroupStrategy.execute(&event, &context).await.unwrap();
+    GroupStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1295,7 +1481,10 @@ async fn group_refuses_a_long_group_id() {
     let mut event = group_event();
     event.tags = vec![tag(&["h", &"a".repeat(65)])];
 
-    GroupStrategy.execute(&event, &context).await.unwrap();
+    GroupStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1315,7 +1504,10 @@ async fn group_refuses_uppercase_hex() {
     let mut event = group_event();
     event.tags = vec![tag(&["h", &"A".repeat(64)])];
 
-    GroupStrategy.execute(&event, &context).await.unwrap();
+    GroupStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1335,7 +1527,10 @@ async fn group_refuses_a_non_hex_group_id() {
     let mut event = group_event();
     event.tags = vec![tag(&["h", &"g".repeat(64)])];
 
-    GroupStrategy.execute(&event, &context).await.unwrap();
+    GroupStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1355,7 +1550,10 @@ async fn group_accepts_lowercase_hex() {
     let mut event = group_event();
     event.tags = vec![tag(&["h", &"0123456789abcdef".repeat(4)])];
 
-    GroupStrategy.execute(&event, &context).await.unwrap();
+    GroupStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
     assert_eq!(fixture.events.events(), vec![event]);
@@ -1376,7 +1574,7 @@ async fn invite_request_refuses_a_client_published_request() {
     let event = invite_request_event();
 
     InviteRequestStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -1398,7 +1596,7 @@ async fn invite_request_never_broadcasts() {
     let event = invite_request_event();
 
     InviteRequestStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -1420,7 +1618,10 @@ async fn join_request_refuses_when_nip43_is_disabled() {
     let (context, mut sink) = authenticated_socket(&fixture, author());
     let event = join_request_event();
 
-    JoinRequestStrategy.execute(&event, &context).await.unwrap();
+    JoinRequestStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1439,7 +1640,10 @@ async fn join_request_refuses_a_stale_created_at() {
     let mut event = join_request_event();
     event.created_at = NOW_SECS - 3600;
 
-    JoinRequestStrategy.execute(&event, &context).await.unwrap();
+    JoinRequestStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1457,7 +1661,10 @@ async fn join_request_refuses_an_unauthenticated_request() {
     let (context, mut sink) = socket(&fixture);
     let event = join_request_event();
 
-    JoinRequestStrategy.execute(&event, &context).await.unwrap();
+    JoinRequestStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1476,7 +1683,10 @@ async fn join_request_refuses_a_request_without_a_claim_tag() {
     let mut event = join_request_event();
     event.tags = Vec::new();
 
-    JoinRequestStrategy.execute(&event, &context).await.unwrap();
+    JoinRequestStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1503,7 +1713,10 @@ async fn join_request_answers_duplicate_when_already_admitted() {
     let (context, mut sink) = authenticated_socket(&fixture, author());
     let event = join_request_event();
 
-    JoinRequestStrategy.execute(&event, &context).await.unwrap();
+    JoinRequestStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1522,7 +1735,10 @@ async fn join_request_refuses_an_unusable_invite_code() {
     let (context, mut sink) = authenticated_socket(&fixture, author());
     let event = join_request_event();
 
-    JoinRequestStrategy.execute(&event, &context).await.unwrap();
+    JoinRequestStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1559,7 +1775,10 @@ async fn the_join_request_admits_and_answers_with_the_welcome() {
     let (context, mut sink) = authenticated_socket(&fixture, author());
     let event = join_request_event();
 
-    JoinRequestStrategy.execute(&event, &context).await.unwrap();
+    JoinRequestStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1607,7 +1826,7 @@ async fn leave_request_refuses_when_nip43_is_disabled() {
     let event = leave_request_event();
 
     LeaveRequestStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -1631,7 +1850,7 @@ async fn leave_request_refuses_a_request_without_the_protected_tag() {
     event.tags = Vec::new();
 
     LeaveRequestStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -1661,7 +1880,7 @@ async fn leave_request_refuses_a_stale_created_at() {
     event.created_at = NOW_SECS - 3600;
 
     LeaveRequestStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -1684,7 +1903,7 @@ async fn leave_request_refuses_an_unauthenticated_request() {
     let event = leave_request_event();
 
     LeaveRequestStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -1705,7 +1924,7 @@ async fn leave_request_answers_ok_when_the_user_is_unknown() {
     let event = leave_request_event();
 
     LeaveRequestStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -1730,7 +1949,7 @@ async fn leave_request_answers_ok_when_the_user_is_not_admitted() {
     let event = leave_request_event();
 
     LeaveRequestStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -1747,7 +1966,7 @@ async fn the_leave_request_revokes_the_admission() {
     let event = leave_request_event();
 
     LeaveRequestStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -1775,7 +1994,7 @@ async fn parameterized_replaceable_uses_an_empty_deduplication_key_without_a_d_t
     let event = parameterized_event(Vec::new());
 
     ParameterizedReplaceableStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -1790,7 +2009,7 @@ async fn parameterized_replaceable_uses_the_first_d_tag_value() {
     let event = parameterized_event(vec![tag(&["d", "one"])]);
 
     ParameterizedReplaceableStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -1804,7 +2023,7 @@ async fn parameterized_replaceable_uses_only_the_first_d_tag_element() {
     let event = parameterized_event(vec![tag(&["d", "one", "two"])]);
 
     ParameterizedReplaceableStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -1819,7 +2038,7 @@ async fn parameterized_replaceable_broadcasts_when_created() {
     let event = parameterized_event(vec![tag(&["d", "one"])]);
 
     ParameterizedReplaceableStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -1845,7 +2064,7 @@ async fn parameterized_replaceable_does_not_broadcast_a_duplicate() {
     let mut hub = hub_receiver(&fixture.hub);
 
     ParameterizedReplaceableStrategy
-        .execute(&event, &context)
+        .execute(&shared(&event), &context)
         .await
         .unwrap();
 
@@ -1867,7 +2086,10 @@ async fn parameterized_replaceable_returns_an_error_when_the_upsert_fails() {
 
     let (context, mut sink) = socket(&fixture);
     let outcome = ParameterizedReplaceableStrategy
-        .execute(&parameterized_event(vec![tag(&["d", "one"])]), &context)
+        .execute(
+            &shared(&parameterized_event(vec![tag(&["d", "one"])])),
+            &context,
+        )
         .await;
 
     assert!(matches!(outcome, Err(RelayError::Storage(_))));
@@ -1888,7 +2110,10 @@ async fn replaceable_upserts_the_event() {
     let context = fixture.anonymous_context(clock(), keys());
     let event = replaceable_event();
 
-    ReplaceableStrategy.execute(&event, &context).await.unwrap();
+    ReplaceableStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         fixture.events.upserts(),
@@ -1904,7 +2129,10 @@ async fn replaceable_broadcasts_when_new() {
     let mut hub = hub_receiver(&fixture.hub);
     let event = replaceable_event();
 
-    ReplaceableStrategy.execute(&event, &context).await.unwrap();
+    ReplaceableStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
     assert_eq!(broadcast(&mut hub), Some(event));
@@ -1919,7 +2147,10 @@ async fn replaceable_does_not_broadcast_when_the_stored_row_wins() {
     let (context, mut sink) = socket(&fixture);
     let mut hub = hub_receiver(&fixture.hub);
 
-    ReplaceableStrategy.execute(&event, &context).await.unwrap();
+    ReplaceableStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1939,14 +2170,17 @@ async fn replaceable_returns_an_error_on_an_unexpected_upsert_failure() {
 
     let (context, mut sink) = socket(&fixture);
     let event = replaceable_event();
-    let outcome = ReplaceableStrategy.execute(&event, &context).await;
+    let outcome = ReplaceableStrategy.execute(&shared(&event), &context).await;
 
     assert!(matches!(outcome, Err(RelayError::Storage(_))));
     assert_eq!(frames(&mut sink), Vec::<String>::new());
 
     fixture.events.fail_upsert(UpsertFailure::DuplicateEvent);
 
-    ReplaceableStrategy.execute(&event, &context).await.unwrap();
+    ReplaceableStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -1991,7 +2225,10 @@ async fn report_creates_the_event() {
     let context = fixture.anonymous_context(clock(), keys());
     let event = report_event();
 
-    ReportStrategy.execute(&event, &context).await.unwrap();
+    ReportStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.events.events(), vec![event]);
 }
@@ -2003,7 +2240,10 @@ async fn report_broadcasts_the_event_when_new() {
     let mut hub = hub_receiver(&fixture.hub);
     let event = report_event();
 
-    ReportStrategy.execute(&event, &context).await.unwrap();
+    ReportStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
     assert_eq!(broadcast(&mut hub), Some(event));
@@ -2018,7 +2258,10 @@ async fn report_does_not_broadcast_or_record_a_duplicate() {
     let (context, mut sink) = socket(&fixture);
     let mut hub = hub_receiver(&fixture.hub);
 
-    ReportStrategy.execute(&event, &context).await.unwrap();
+    ReportStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -2036,7 +2279,7 @@ async fn report_records_full_weight_for_a_direct_follow() {
     let context = fixture.anonymous_context(clock(), keys());
 
     ReportStrategy
-        .execute(&report_event(), &context)
+        .execute(&shared(&report_event()), &context)
         .await
         .unwrap();
 
@@ -2050,7 +2293,7 @@ async fn report_records_zero_weight_outside_the_graph() {
     let context = fixture.anonymous_context(clock(), keys());
 
     ReportStrategy
-        .execute(&report_event(), &context)
+        .execute(&shared(&report_event()), &context)
         .await
         .unwrap();
 
@@ -2068,7 +2311,10 @@ async fn report_is_stored_unweighted_when_the_graph_is_unavailable() {
     // so the row is stored unweighted rather than the write being skipped.
     let event = report_event();
 
-    ReportStrategy.execute(&event, &context).await.unwrap();
+    ReportStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.reports.reports(), vec![expected_report(0.0, false)]);
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
@@ -2080,7 +2326,7 @@ async fn report_records_a_max_weight_actionable_row_for_a_moderator() {
     let context = fixture.anonymous_context(clock(), keys());
 
     ReportStrategy
-        .execute(&report_event(), &context)
+        .execute(&shared(&report_event()), &context)
         .await
         .unwrap();
 
@@ -2093,7 +2339,7 @@ async fn report_marks_the_target_hidden_when_hiding_is_enabled() {
     let context = fixture.anonymous_context(clock(), keys());
 
     ReportStrategy
-        .execute(&report_event(), &context)
+        .execute(&shared(&report_event()), &context)
         .await
         .unwrap();
 
@@ -2106,7 +2352,7 @@ async fn report_does_not_mark_the_target_when_hiding_is_disabled() {
     let context = fixture.anonymous_context(clock(), keys());
 
     ReportStrategy
-        .execute(&report_event(), &context)
+        .execute(&shared(&report_event()), &context)
         .await
         .unwrap();
 
@@ -2122,7 +2368,7 @@ async fn report_does_not_mark_the_target_for_a_non_moderator() {
     let context = fixture.anonymous_context(clock(), keys());
 
     ReportStrategy
-        .execute(&report_event(), &context)
+        .execute(&shared(&report_event()), &context)
         .await
         .unwrap();
 
@@ -2136,7 +2382,7 @@ async fn report_does_not_consult_the_graph_for_a_moderator() {
     let context = fixture.anonymous_context(clock(), keys());
 
     ReportStrategy
-        .execute(&report_event(), &context)
+        .execute(&shared(&report_event()), &context)
         .await
         .unwrap();
 
@@ -2150,7 +2396,10 @@ async fn report_records_nothing_without_a_valid_target() {
     let mut event = report_event();
     event.tags = Vec::new();
 
-    ReportStrategy.execute(&event, &context).await.unwrap();
+    ReportStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.reports.reports(), Vec::new());
 }
@@ -2162,7 +2411,10 @@ async fn report_records_nothing_for_a_moderator_without_a_valid_target() {
     let mut event = report_event();
     event.tags = Vec::new();
 
-    ReportStrategy.execute(&event, &context).await.unwrap();
+    ReportStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.reports.reports(), Vec::new());
 }
@@ -2179,7 +2431,10 @@ async fn report_records_one_row_per_target_in_one_batch() {
         tag(&["e", &other_event_id().to_string(), "nudity"]),
     ];
 
-    ReportStrategy.execute(&event, &context).await.unwrap();
+    ReportStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.reports.report_writes().len(), 1);
     assert_eq!(
@@ -2207,7 +2462,10 @@ async fn report_stores_the_event_without_scoring_when_nip56_is_off() {
     let mut hub = hub_receiver(&fixture.hub);
     let event = report_event();
 
-    ReportStrategy.execute(&event, &context).await.unwrap();
+    ReportStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.events.events(), vec![event.clone()]);
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
@@ -2224,7 +2482,10 @@ async fn report_does_not_reject_the_event_when_recording_fails() {
     let (context, mut sink) = socket(&fixture);
     let event = report_event();
 
-    ReportStrategy.execute(&event, &context).await.unwrap();
+    ReportStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
     assert_eq!(fixture.reports.reports(), Vec::new());
@@ -2236,7 +2497,9 @@ async fn report_returns_an_error_when_the_create_fails() {
     fixture.events.fail_create(true);
 
     let context = fixture.anonymous_context(clock(), keys());
-    let outcome = ReportStrategy.execute(&report_event(), &context).await;
+    let outcome = ReportStrategy
+        .execute(&shared(&report_event()), &context)
+        .await;
 
     assert!(matches!(outcome, Err(RelayError::Storage(_))));
     assert_eq!(fixture.reports.reports(), Vec::new());
@@ -2322,7 +2585,10 @@ async fn timestamp_stores_and_broadcasts_a_valid_proof() {
     let mut hub = hub_receiver(&fixture.hub);
     let event = timestamp_event();
 
-    TimestampStrategy.execute(&event, &context).await.unwrap();
+    TimestampStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.events.events(), vec![event.clone()]);
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
@@ -2338,7 +2604,10 @@ async fn timestamp_answers_duplicate_without_broadcasting() {
     let (context, mut sink) = socket(&fixture);
     let mut hub = hub_receiver(&fixture.hub);
 
-    TimestampStrategy.execute(&event, &context).await.unwrap();
+    TimestampStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -2354,7 +2623,10 @@ async fn timestamp_accepts_an_event_without_a_k_tag() {
     let mut event = timestamp_event();
     event.tags = vec![tag(&["e", &attested_id().to_string()])];
 
-    TimestampStrategy.execute(&event, &context).await.unwrap();
+    TimestampStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(fixture.events.events(), vec![event.clone()]);
     assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
@@ -2367,7 +2639,10 @@ async fn timestamp_refuses_a_missing_e_tag() {
     let mut event = timestamp_event();
     event.tags = Vec::new();
 
-    TimestampStrategy.execute(&event, &context).await.unwrap();
+    TimestampStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -2390,7 +2665,10 @@ async fn timestamp_refuses_multiple_e_tags() {
         tag(&["e", &hex(0xbb, 64)]),
     ];
 
-    TimestampStrategy.execute(&event, &context).await.unwrap();
+    TimestampStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -2410,7 +2688,10 @@ async fn timestamp_refuses_a_malformed_e_tag() {
     let mut event = timestamp_event();
     event.tags = vec![tag(&["e", "not-a-hex-id"])];
 
-    TimestampStrategy.execute(&event, &context).await.unwrap();
+    TimestampStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -2430,7 +2711,10 @@ async fn timestamp_refuses_uppercase_hex_in_the_e_tag() {
     let mut event = timestamp_event();
     event.tags = vec![tag(&["e", &attested_id().to_string().to_uppercase()])];
 
-    TimestampStrategy.execute(&event, &context).await.unwrap();
+    TimestampStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -2453,7 +2737,10 @@ async fn timestamp_refuses_a_non_integer_k_tag() {
         tag(&["k", "banana"]),
     ];
 
-    TimestampStrategy.execute(&event, &context).await.unwrap();
+    TimestampStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -2473,7 +2760,10 @@ async fn timestamp_refuses_a_negative_k_tag() {
     let mut event = timestamp_event();
     event.tags = vec![tag(&["e", &attested_id().to_string()]), tag(&["k", "-1"])];
 
-    TimestampStrategy.execute(&event, &context).await.unwrap();
+    TimestampStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -2497,7 +2787,10 @@ async fn timestamp_refuses_multiple_k_tags() {
         tag(&["k", "2"]),
     ];
 
-    TimestampStrategy.execute(&event, &context).await.unwrap();
+    TimestampStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -2517,7 +2810,10 @@ async fn timestamp_refuses_a_mismatched_ots_digest() {
     let mut event = timestamp_event();
     event.content = valid_ots_for(&EventId::from_byte_array([0xdd; 32]));
 
-    TimestampStrategy.execute(&event, &context).await.unwrap();
+    TimestampStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -2538,7 +2834,10 @@ async fn timestamp_refuses_content_that_is_not_an_ots_proof() {
     event.content =
         STANDARD.encode(b"this is long enough to reach the header check, but it is not a proof");
 
-    TimestampStrategy.execute(&event, &context).await.unwrap();
+    TimestampStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -2558,7 +2857,10 @@ async fn timestamp_refuses_empty_content() {
     let mut event = timestamp_event();
     event.content = String::new();
 
-    TimestampStrategy.execute(&event, &context).await.unwrap();
+    TimestampStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
@@ -2595,7 +2897,10 @@ async fn vanish_soft_deletes_the_other_events_and_stores_the_request() {
     let (context, mut sink) = socket(&fixture);
     let event = vanish_event();
 
-    VanishStrategy.execute(&event, &context).await.unwrap();
+    VanishStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         fixture.events.delete_except_kinds_calls(),
@@ -2613,7 +2918,10 @@ async fn vanish_never_broadcasts() {
     let mut hub = hub_receiver(&fixture.hub);
     let event = vanish_event();
 
-    VanishStrategy.execute(&event, &context).await.unwrap();
+    VanishStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(frames(&mut sink).len(), 1);
     assert_eq!(broadcast(&mut hub), None);
@@ -2627,10 +2935,118 @@ async fn vanish_answers_duplicate_when_the_request_exists() {
 
     let (context, mut sink) = socket(&fixture);
 
-    VanishStrategy.execute(&event, &context).await.unwrap();
+    VanishStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
 
     assert_eq!(
         frames(&mut sink),
         vec![ok_frame(&event, true, "duplicate:")]
+    );
+}
+
+#[tokio::test]
+async fn join_publishes_the_membership_list() {
+    let fixture = Fixture::new(nip43_publishing());
+    fixture
+        .invites
+        .create(
+            "valid-code",
+            &CreateInviteCodeOptions {
+                expires_at: None,
+                remaining_uses: FieldUpdate::Set(1),
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (context, mut sink) = publishing_authenticated_socket(&fixture, author());
+    let mut hub = hub_receiver(&fixture.hub);
+    let event = join_request_event();
+
+    JoinRequestStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        frames(&mut sink),
+        vec![ok_frame(
+            &event,
+            true,
+            "info: welcome to wss://relay.example.com!"
+        )]
+    );
+    let lists: Vec<Event> = fixture
+        .events
+        .events()
+        .into_iter()
+        .filter(|event| event.kind == Kind(13_534))
+        .collect();
+    assert_eq!(lists.len(), 1);
+    let author_hex = author().to_string();
+    assert_eq!(
+        lists[0].tags,
+        vec![tag(&["-"]), tag(&["member", &author_hex])]
+    );
+    assert_eq!(
+        broadcast(&mut hub).map(|event| event.kind),
+        Some(Kind(13_534))
+    );
+}
+
+#[tokio::test]
+async fn leave_publishes_the_membership_list() {
+    let fixture = Fixture::new(nip43_publishing());
+    fixture.users.insert(admitted_user());
+    let (context, mut sink) = publishing_authenticated_socket(&fixture, author());
+    let mut hub = hub_receiver(&fixture.hub);
+    let event = leave_request_event();
+
+    LeaveRequestStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
+
+    assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
+    let lists: Vec<Event> = fixture
+        .events
+        .events()
+        .into_iter()
+        .filter(|event| event.kind == Kind(13_534))
+        .collect();
+    assert_eq!(lists.len(), 1);
+    assert_eq!(lists[0].tags, vec![tag(&["-"])]);
+    assert_eq!(
+        broadcast(&mut hub).map(|event| event.kind),
+        Some(Kind(13_534))
+    );
+}
+
+#[tokio::test]
+async fn vanish_publishes_the_membership_list() {
+    let fixture = Fixture::new(nip43_publishing());
+    let (context, mut sink) = publishing_socket(&fixture);
+    let mut hub = hub_receiver(&fixture.hub);
+    let event = vanish_event();
+
+    VanishStrategy
+        .execute(&shared(&event), &context)
+        .await
+        .unwrap();
+
+    assert_eq!(frames(&mut sink), vec![ok_frame(&event, true, "")]);
+    let lists: Vec<Event> = fixture
+        .events
+        .events()
+        .into_iter()
+        .filter(|event| event.kind == Kind(13_534))
+        .collect();
+    assert_eq!(lists.len(), 1);
+    assert_eq!(lists[0].tags, vec![tag(&["-"])]);
+    assert_eq!(
+        broadcast(&mut hub).map(|event| event.kind),
+        Some(Kind(13_534))
     );
 }

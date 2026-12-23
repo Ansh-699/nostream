@@ -42,6 +42,10 @@ struct Cli {
     listen_port: Option<u16>,
 
     /// Override the log level (info, debug, warn, error).
+    ///
+    /// In `--mcp-stdio` mode the MCP SDK's (`rmcp`) debug/trace lines are suppressed, whatever
+    /// set the level, so a request's arguments never reach the log; nostream's own debug lines
+    /// are unaffected.
     #[arg(long)]
     log_level: Option<String>,
 
@@ -270,8 +274,19 @@ async fn serve(
         relay_config,
     );
 
-    let client =
-        Arc::new(ReqwestClient::new().map_err(|error| DaemonError::Setup(error.to_string()))?);
+    // The NIP-05 proxy mode is read once, with the same environment lookup the stores use:
+    // `pin` is the only mode that honours `HTTPS_PROXY` (ADR 0023, D3).
+    let nip05_proxy =
+        nostream_services::nip05_egress::resolve_proxy(settings.nip05.as_ref(), &|key| {
+            std::env::var(key).ok()
+        });
+    let client = Arc::new(
+        ReqwestClient::with_nip05_proxy(
+            Arc::new(nostream_services::http::SystemResolver),
+            nip05_proxy,
+        )
+        .map_err(|error| DaemonError::Setup(error.to_string()))?,
+    );
     let http: Arc<dyn HttpClient> = client.clone();
     let fetch: Arc<dyn Nip05Fetch> = client;
     let context = ServiceContext {
@@ -333,7 +348,12 @@ async fn serve(
     // the accept task.
     let status_connections = Arc::clone(relay.connection_cap());
     let connection_shutdown = shutdown.clone();
-    let http_fallback = nostreamd::admin_http::AdminHttp::new(admin_router);
+    let http_fallback = nostreamd::admin_http::AdminHttp::new(
+        admin_router,
+        Arc::clone(&admin_state),
+        Arc::clone(&settings),
+        relay_public_key,
+    );
     let accept_task =
         tokio::spawn(acceptor.run_with_http(relay, http_fallback, connection_shutdown));
 

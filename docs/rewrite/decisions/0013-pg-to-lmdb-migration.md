@@ -12,14 +12,14 @@ not have: a copy of every table from the Postgres store into an LMDB store, resu
 a crash, with a record of what it moved so the result can be checked before anything is
 pointed at it.
 
-The nine repository traits cannot carry that copy. No trait enumerates a table — every read
+The ten repository traits cannot carry that copy. No trait enumerates a table — every read
 is a filtered query — and every write is shaped like "a new row now": `create` stamps
 `first_seen` with the clock, the invoice insert clears `amount_paid` and `confirmed_at`,
 `UserPatch` carries neither `balance` nor `created_at`, and the outbox and delivery-log
 inserts mint fresh ids. A trait-only copy would be both lossy and partial, which is the one
 thing a cutover tool must not be.
 
-This document records the twelve decisions the tool rests on, each with the reason it was
+This document records the thirteen decisions the tool rests on, each with the reason it was
 taken.
 
 ## The copy goes through a migration-only seam (D1)
@@ -31,8 +31,8 @@ own first.
 
 The alternative was to implement the copy in the CLI, and it loses on three counts. The
 Postgres row decoders are in-crate, the event column list is private to the crate
-(`postgres/sql.rs`), and eight of the nine LMDB per-table write paths already exist in
-`lmdb/`. A CLI-side copy would restate nine column lists and nine index write paths and
+(`postgres/sql.rs`), and nine of the ten LMDB per-table write paths already exist in
+`lmdb/`. A CLI-side copy would restate ten column lists and ten index write paths and
 drift from the ones the relay uses. The seam is also the only place where "write this row
 exactly" can sit beside the write paths it has to agree with.
 
@@ -44,11 +44,15 @@ The cost is a public surface in a crate that documents what it does not own. The
 `lib.rs` says which half it owns — the seam, not the tool — and the doc comment on the
 module repeats it where an implementor meets it.
 
-## Nine tables, two stated limits (D2)
+## Ten tables, two stated limits (D2)
 
-`MigratedTable` has nine variants: `dvm_jobs`, `events`, `invite_codes`, `invoices`,
-`nip05_verifications`, `notification_delivery_log`, `notification_outbox`, `reports`,
-`users`. They are the tables the store has a repository and a database for.
+`MigratedTable` has ten variants: `dvm_jobs`, `events`, `invite_codes`, `invoices`,
+`nip05_verifications`, `notification_delivery_log`, `notification_outbox`, `peering_payments`,
+`reports`, `users`. They are the tables the store has a repository and a database for.
+
+`peering_payments` carries the composite primary key `(peer_pubkey, direction)` and the
+seller-side active/renewal-pending sweep index, so its migration writer writes both the primary
+row and the sweep entry; its Postgres cursor compares the two key columns in order.
 
 Two of the capture's tables are not moved, and both are stated limits rather than omissions:
 
@@ -88,6 +92,16 @@ the bytes — after exactly two normalisations: `EventRecord::row_id` is set to 
 every `DateTime<Utc>` is truncated to the microsecond precision a PostgreSQL `timestamp`
 column has. Both are what makes a source row and its stored copy project identically.
 
+The invoice projection is frozen at the pre-peering shape. An admission invoice with no terms
+serialises without `purpose`, `term_amount_msats` and `term_period_seconds`, which is
+byte-for-byte the row written before those columns existed; a subscription or peering invoice,
+or an admission invoice that carries terms, serialises the new fields. The columns were added
+without a manifest-format bump because an existing format-2 manifest still verified at the
+time; format 3 keeps the same canonical bytes for those rows so the later bump did not move
+them (D7). Freezing the projection rather than adding `skip_serializing_if` to the fields keeps
+that property when a later field is added: it joins the frozen struct only if the canonical
+format is deliberately versioned.
+
 The checksum is the 256-bit sum of per-row `SHA-256(len32 ‖ key ‖ canonical)`, added
 modulo 2^256. Three properties made that shape the choice: the sum does not depend on the
 order rows are read in, it needs constant memory over a table of any size, and it composes
@@ -97,6 +111,19 @@ it had rather than starting again.
 It is a corruption and completeness check — any added, removed or altered row moves it — and
 not a cryptographic commitment, and it is not a defence against a deliberate collision.
 Nothing here needs one.
+
+The checksum proves the target, not the source. It is recomputed from the store alone and
+moves when a row there is added, removed or altered, so it proves the store holds exactly the
+rows the copy wrote — and nothing about what the source held. The manifest's `rows` and
+checksum are folded from the same batches the store receives, so a source read that ended a
+table early was recorded as that table's complete total and verified clean against itself
+(#1306). What closes that is the manifest's second number: `source_rows`, the source's own
+`count(*)` taken once per table before its first page, which verify requires the target's row
+count to equal. A count proves the copy moved every row the source held when it was asked; it
+does not prove the source did not change while it was being copied — a row deleted after the
+count and before its page fails verify, and a delete and an insert that leave the total
+unchanged can still pass — so the premise stays D9's stopped relay, and the proof remains a
+corruption and completeness check rather than a cryptographic commitment.
 
 ## Resume is per table, and a replay is one batch (D5)
 
@@ -168,9 +195,19 @@ still resolves an absolute name, and a rename inside that pair still reaches the
 it needs an fd-relative environment open inside heed, which is a dependency change and not a
 change here.
 
-No line the command prints names the descriptor: every message built from a root-joined path is
-translated back to the target the operator typed, because `/proc/self/fd/<n>` dies with the
-process and is not a path anyone can act on. The cost of the pin, recorded rather than left to be
+Every error message built from a root-joined path is translated back to the target the operator
+typed, because `/proc/self/fd/<n>` dies with the process and is not a path anyone can act on. The
+`Store:` summary is not one of those messages: it takes a separate route, printing
+`fs::canonicalize(store_path(root))` and falling back to `store_path(root)` unchanged when
+canonicalisation fails. Where `root` is the procfs spelling and the canonicalisation fails, the
+line can therefore print `/proc/self/fd/<n>/lmdb`. A pin that is gone is one way to fail, since the
+descriptor dies with it. Another is an `lmdb` child renamed after the last manifest write: the pin
+holds the target directory, not the store under it, so canonicalising the child can fail while the
+pin is open. Neither is a normal run's shape — the pin outlives every use of the root, and the copy
+is the only writer while it holds the target — and both need an actor who can write the target,
+which is the interval the pin narrows rather than closes.
+
+The cost of the pin, recorded rather than left to be
 discovered: `--verify` now opens the target directory itself, so it needs **read** permission on
 the target where the path-only version needed search alone, and a `0300` target is refused by the
 pin with the target's own path in the line. That is accepted and not mitigated — the target is a
@@ -192,10 +229,20 @@ database handle only once its opening transaction has committed: a dropped read 
 leaves the handles unusable, and the next transaction on them answers `Invalid argument` —
 which a fresh process, having no earlier committed open to inherit them from, hits on its
 first read. Every in-process test misses it, because the store was opened writable first.
-LMDB's read-only open is not entirely a read: it recreates `lock.mdb` beside an existing
-`data.mdb` (measured), and a target directory it cannot create that file in is refused. The
+When any named database this build opens is absent from an older store, `open_existing`
+refuses with `StorageError::OutdatedStore` naming every missing database, the store path, and
+the upgrade prerequisite (an initialization-only writable open through `LmdbBackend::open` with
+the current version and the relay stopped per D9, not daemon startup — `nostreamd` enqueues
+`relay.restarted` into the manifest-covered `notification_outbox` and `--data-dir` does not
+select LMDB — and not `--verify`, then re-run verification). The CLI adds the migration alternative of restarting on
+a fresh `--target`; names are listed rather than treated as empty because a manifest's table
+entries cannot be verified against a database the store does not hold, and the presence check
+never creates a name (ADR 0011, #1571).
+LMDB's read-only open is not entirely a read: it recreates an absent `lock.mdb` beside an
+existing `data.mdb`, and updates its reader slot when the file is already there (measured); a
+target directory it cannot create that file in is refused. The
 ordinary opener would answer a verify of a store that is not there with a fresh empty
-environment and nine short tables — a check that reports corruption it caused. heed's
+environment and ten short tables — a check that reports corruption it caused. heed's
 process-global registry answers `BadOpenOptions` for a second open of one path with different
 options, and it holds the environment process-wide, so dropping a handle does not free the
 path. That is why the resume check asks whether `data.mdb` is there instead of opening the
@@ -217,8 +264,16 @@ Postgres from `DB_URI`, else the `DB_*` parts.
 
 ## The manifest (D7)
 
-The manifest is `<target>/migration-manifest.json`: `format: 1`, `not_migrated` with the two
-table names, and one entry per table carrying `rows`, `checksum`, `after` and `complete`.
+The manifest is `<target>/migration-manifest.json`: `format: 3`, `not_migrated` with the two
+table names, and one entry per table carrying `rows`, `source_rows`, `checksum`, `after` and
+`complete`. `source_rows` is the source's own `count(*)`, taken once before the table's first
+page. Format 3 adds the `peering_payments` entry to the ten tables; a format-2 manifest has
+only the old nine entries and is refused by its format rather than treated as missing a table.
+The reader refuses any other format, so a manifest of the previous shape is refused rather
+than verified under the weaker claim that had no source count or no ledger. The consequence is
+recorded because it is not free: a copy interrupted under the previous build cannot advance a
+format-1 or format-2 manifest, and a store that holds rows and carries no manifest is refused
+too, so such a run restarts on a fresh `--target`.
 
 It carries no timestamp, no rate and no path. That is what makes two runs over the same
 source produce byte-identical manifests, and what lets an interrupted-then-resumed run be
@@ -237,6 +292,9 @@ write and prints two lines:
 Migrated {total} rows in {ms} ms
 Events throughput: {rate} events/s
 ```
+
+D13 adds progress lines before this block and a total line after the `Store:` line; within the
+block these two are unchanged and first.
 
 `total` is the rows this invocation wrote, and the rate is `events * 1000 / max(ms, 1)` over
 the `events` table only. Both numbers are plain digits so a reader can recompute the rate
@@ -280,12 +338,50 @@ colliding with them.
 ## The source is read-only (D12)
 
 The migration issues no `INSERT`, `UPDATE`, `DELETE` or DDL against Postgres, does not run
-the embedded migrator, and runs no statement but the nine paged reads. Its schema contract
-is the migrations' own, so a source that has not been migrated fails with the driver's
-error rather than being repaired in place.
+the embedded migrator, and runs no statement but the ten paged reads and one `count(*)` per
+table. Its schema contract is the migrations' own, so a source that has not been migrated
+fails with the driver's error rather than being repaired in place.
 
 A read that repaired its source would be a second writer on a live relay's database and
 would make a failed run something an operator has to undo.
+
+## Progress is reported as it happens (D13)
+
+A copy that prints nothing until its last row cannot be told from a hung one, so the copy
+prints one line per table as it moves, on the same stream as its summary:
+
+```
+Resuming {table} from {rows}/{source_rows} rows, after {cursor}
+{table}: {rows}/{source_rows} rows, after {cursor}
+```
+
+The first is printed once per incomplete table the manifest records progress for, before that
+first read; it is what tells a resumed run which table it continues and from which key. The
+second is printed after the manifest write for a table's first batch, for a batch that carries
+the table's row count across a multiple of 100 000 rows, for the read that completes it, and
+for a table the source holds no rows in — never before the write, so the numbers on the line
+are the ones a resume would read. `rows` and `source_rows` are the manifest's two counts and
+the cursor is the manifest's `after` in its hexadecimal spelling. Whether a table's key is a
+credential is decided beside `name()` and `key()` (`MigratedTable::key_is_credential`), so a
+table added there must decide before it can print: `invite_codes`' cursor is the invite code
+itself (D5), so its lines print `after redacted`; a table with no cursor yet prints `after none`.
+
+The summary gains one line after `Store:`, which is the migration's own total rather than this
+run's:
+
+```
+Migration total: {rows} rows ({total} this run)
+```
+
+`rows` is the sum the manifest's ten entries carry and `total` is D8's. No field is added to
+the manifest (D7): the total is a sum over entries it already holds. D8's two lines are
+unchanged, keep their text, and stay first in this closing block.
+
+A write to a closed stdout now ends the copy at the first progress line rather than after its
+last row: the failure is an `io::Error` like any other and exits 1, the manifest keeps every
+batch that was durable, and the next run resumes. `import` takes the opposite policy — it keeps
+copying and reports the failed write at the end — so the difference here is deliberate: the
+copy stops at the line that failed, as it already does when a batch's own write fails.
 
 ## What this record does not decide
 
@@ -293,5 +389,5 @@ would make a failed run something an operator has to undo.
 - No cutover, and no judgement that the migrated store is fit to serve.
 - No migration of `user_subscriptions` or `event_tags`.
 - No reverse migration, and no migration between two Postgres databases.
-- No change to the nine traits, the LMDB encodings, the database list, the Postgres schema,
+- No change to the repository traits, the LMDB encodings, the database list, the Postgres schema,
   `LMDB_MAP_SIZE`, `LMDB_MAX_DBS` or the maximum key length.

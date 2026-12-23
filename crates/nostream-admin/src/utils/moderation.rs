@@ -5,16 +5,14 @@
 //! capture does (`applyLimitsToUserSettings`) and what keeps the kind rules — numbers or
 //! `[start, end]` pairs — byte-identical through a round trip.
 //!
-//! **A narrowing, recorded rather than hidden:** pubkeys are accepted in the 64-character hex
-//! form only. shortcut: hex pubkeys only, upgrade when `nostream-core` grows a bech32 decoder.
-//! The capture also accepts an `npub`, and this tree has no bech32 decoder
-//! (`crates/nostream-relay/src/handlers/subscribe.rs:152-153` refuses the same form for the
-//! same reason). An `npub` is a `400` here, never silently stored.
+//! Pubkeys accept either 64 hex characters (normalized to lowercase) or a NIP-19 `npub1…` bech32
+//! string decoded via [`nostream_core::nip19::decode_npub_hex`]; anything else answers `400`,
+//! never silently stored.
 
 use std::net::IpAddr;
 use std::str::FromStr;
 
-use nostream_config::{Issue, validate_document};
+use nostream_config::{Issue, validate_document_and_fit};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -103,7 +101,7 @@ impl From<ModerationError> for AdminError {
             ModerationError::Validation(issues) => AdminError::Invalid(
                 issues
                     .iter()
-                    .map(|issue| issue.to_string())
+                    .map(Issue::to_string)
                     .collect::<Vec<String>>()
                     .join("; "),
             ),
@@ -234,10 +232,28 @@ pub fn is_hex_pubkey(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
+/// Normalizes a moderation pubkey target: accepts a 64-character hex pubkey (lowercased) or a
+/// NIP-19 `npub1…` bech32 pubkey decoded to lowercase hex.
+pub fn normalize_pubkey(raw: &str) -> Result<String, ModerationError> {
+    let candidate = raw.trim();
+    if candidate.is_empty() {
+        return Err(ModerationError::Message(PUBKEY_REQUIRED.to_owned()));
+    }
+    let lower = candidate.to_ascii_lowercase();
+    if is_hex_pubkey(&lower) {
+        return Ok(lower);
+    }
+    if lower.starts_with("npub1") {
+        return nostream_core::nip19::decode_npub_hex(candidate)
+            .map_err(|_| ModerationError::Message(PUBKEY_REQUIRED.to_owned()));
+    }
+    Err(ModerationError::Message(PUBKEY_REQUIRED.to_owned()))
+}
+
 fn require_pubkey(fields: &ActionFields) -> Result<String, ModerationError> {
     match fields.pubkey.as_deref() {
-        Some(pubkey) if is_hex_pubkey(pubkey) => Ok(pubkey.to_owned()),
-        _ => Err(ModerationError::Message(PUBKEY_REQUIRED.to_owned())),
+        Some(pubkey) => normalize_pubkey(pubkey),
+        None => Err(ModerationError::Message(PUBKEY_REQUIRED.to_owned())),
     }
 }
 
@@ -350,13 +366,13 @@ pub fn normalize(limits: &ModerationLimits) -> Result<ModerationLimits, Moderati
         |values: &[String], label: &str| -> Result<Vec<String>, ModerationError> {
             let mut normalized = Vec::new();
             for raw in values {
-                if !is_hex_pubkey(raw) {
-                    return Err(ModerationError::Message(format!(
+                let pubkey = normalize_pubkey(raw).map_err(|_| {
+                    ModerationError::Message(format!(
                         "{label} must contain 64-character hex pubkeys or npubs"
-                    )));
-                }
-                if !normalized.contains(raw) {
-                    normalized.push(raw.clone());
+                    ))
+                })?;
+                if !normalized.contains(&pubkey) {
+                    normalized.push(pubkey);
                 }
             }
             Ok(normalized)
@@ -392,7 +408,7 @@ pub fn normalize(limits: &ModerationLimits) -> Result<ModerationLimits, Moderati
 
 /// The merged document's validation issues (`Validation failed`'s `issues`).
 pub fn validation_issues(merged: &serde_yaml::Value, defaults: &serde_yaml::Value) -> Vec<Issue> {
-    validate_document(merged, defaults)
+    validate_document_and_fit(merged, defaults)
 }
 
 #[cfg(test)]
@@ -454,6 +470,54 @@ mod tests {
     }
 
     #[test]
+    fn an_npub_is_decoded_for_ban_unban_and_normalize() {
+        let npub = "npub1yt5qf5nw694k3k6jt8ncgj0fdk4463jv3arshk37kxnsgeljc7fsmhwffw";
+        let hex = "22e804d26ed16b68db5259e78449e96dab5d464c8f470bda3eb1a70467f2c793";
+
+        let banned = apply_action(
+            &ModerationLimits::default(),
+            ModerationAction::BanPubkey,
+            &ActionFields {
+                pubkey: Some(format!(" {npub} ")),
+                ..ActionFields::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(banned.pubkey.blacklist, vec![hex.to_owned()]);
+
+        let unbanned = apply_action(
+            &banned,
+            ModerationAction::UnbanPubkey,
+            &ActionFields {
+                pubkey: Some(npub.to_owned()),
+                ..ActionFields::default()
+            },
+        )
+        .unwrap();
+        assert!(unbanned.pubkey.blacklist.is_empty());
+
+        let mut raw_limits = ModerationLimits::default();
+        raw_limits.pubkey.blacklist.push(npub.to_owned());
+        raw_limits.pubkey.blacklist.push(hex.to_owned());
+        let normalized = normalize(&raw_limits).unwrap();
+        assert_eq!(normalized.pubkey.blacklist, vec![hex.to_owned()]);
+    }
+
+    #[test]
+    fn a_malformed_npub_is_refused() {
+        let error = apply_action(
+            &ModerationLimits::default(),
+            ModerationAction::BanPubkey,
+            &ActionFields {
+                pubkey: Some("npub1invalid".to_owned()),
+                ..ActionFields::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, ModerationError::Message(message) if message == PUBKEY_REQUIRED));
+    }
+
+    #[test]
     fn writing_limits_leaves_other_keys_alone() {
         let user: serde_yaml::Value = serde_yaml::from_str("info:\n  name: Example\n").unwrap();
         let mut limits = ModerationLimits::default();
@@ -466,6 +530,37 @@ mod tests {
         assert_eq!(
             written["limits"]["event"]["pubkey"]["blacklist"][0],
             serde_yaml::Value::String("ab".repeat(32))
+        );
+    }
+
+    /// The join stays raw and the log writer escapes it once, so an operator-controlled path
+    /// cannot forge a second line in a logged `AdminError` (#1536, ADR 0022 D4).
+    #[test]
+    fn the_admin_error_writer_escapes_a_validation_join_once() {
+        let error = AdminError::from(ModerationError::Validation(vec![Issue::new(
+            "eventStore.back\nend",
+            "Unknown setting key",
+        )]));
+
+        assert_eq!(
+            error.to_string().lines().count(),
+            2,
+            "Display stays verbatim: {error:?}"
+        );
+        let rendered = crate::error::EscapedAdminError(&error).to_string();
+        assert_eq!(rendered.lines().count(), 1, "{rendered:?}");
+        assert!(
+            rendered.starts_with("admin request is invalid: "),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("eventStore.back\\nend"), "{rendered:?}");
+        assert!(
+            !rendered.contains("eventStore.back\\\\nend"),
+            "the escape is not doubled: {rendered:?}"
+        );
+        assert!(
+            !rendered.chars().any(char::is_control),
+            "no raw control character: {rendered:?}"
         );
     }
 }

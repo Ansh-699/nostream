@@ -287,6 +287,101 @@ fn accepts_both_bounds_at_their_ceilings() {
     assert_eq!(issues(&document), Vec::<String>::new());
 }
 
+/// A NaN is reported once — by the zero rule, whose `> 0` it fails — rather than twice: the
+/// ceiling rules skip it, so `.nan` sits with the one-issue probes rather than making its own
+/// class of document (#1050). `is_nan`, not `is_finite`: an infinite value still meets its
+/// ceiling's comparison the ordinary way and stays reported.
+#[test]
+fn the_frame_memory_budget_reports_one_issue_per_probe() {
+    for (value, expected) in [
+        (
+            ".nan",
+            "network.frameMemoryBudgetBytes: frameMemoryBudgetBytes must be greater than 0",
+        ),
+        (
+            ".inf",
+            "network.frameMemoryBudgetBytes: the file states .inf; \
+             frameMemoryBudgetBytes must be at most 1099511627776",
+        ),
+        (
+            "-1",
+            "network.frameMemoryBudgetBytes: frameMemoryBudgetBytes must be greater than 0",
+        ),
+        (
+            "1e40",
+            "network.frameMemoryBudgetBytes: the file states 1e40; \
+             frameMemoryBudgetBytes must be at most 1099511627776",
+        ),
+        (
+            "NaN",
+            "network.frameMemoryBudgetBytes: Expected number, got string",
+        ),
+    ] {
+        let document = set_by_path(
+            &defaults(),
+            "network.frameMemoryBudgetBytes",
+            serde_yaml::from_str(&format!("network:\n  frameMemoryBudgetBytes: {value}\n"))
+                .map(|document: Value| {
+                    nostream_config::path::get_by_path(&document, "network.frameMemoryBudgetBytes")
+                        .expect("the probe path parses")
+                        .cloned()
+                        .expect("the probe document carries the key")
+                })
+                .expect("the probe document parses"),
+        )
+        .expect("frameMemoryBudgetBytes is writable");
+        assert_eq!(issues(&document), vec![expected.to_owned()], "for {value}");
+    }
+}
+
+#[test]
+fn the_max_connections_per_ip_reports_one_issue_per_probe() {
+    for (value, expected) in [
+        (
+            ".nan",
+            "limits.connection.maxConnectionsPerIp: maxConnectionsPerIp must be greater than 0",
+        ),
+        (
+            ".inf",
+            "limits.connection.maxConnectionsPerIp: the file states .inf; maxConnectionsPerIp \
+             must be at most 131072",
+        ),
+        (
+            "-1",
+            "limits.connection.maxConnectionsPerIp: maxConnectionsPerIp must be greater than 0",
+        ),
+        (
+            "1e40",
+            "limits.connection.maxConnectionsPerIp: the file states 1e40; maxConnectionsPerIp \
+             must be at most 131072",
+        ),
+        (
+            "NaN",
+            "limits.connection.maxConnectionsPerIp: Expected number, got string",
+        ),
+    ] {
+        let document = set_by_path(
+            &defaults(),
+            "limits.connection.maxConnectionsPerIp",
+            serde_yaml::from_str(&format!(
+                "limits:\n  connection:\n    maxConnectionsPerIp: {value}\n"
+            ))
+            .map(|document: Value| {
+                nostream_config::path::get_by_path(
+                    &document,
+                    "limits.connection.maxConnectionsPerIp",
+                )
+                .expect("the probe path parses")
+                .cloned()
+                .expect("the probe document carries the key")
+            })
+            .expect("the probe document parses"),
+        )
+        .expect("maxConnectionsPerIp is writable");
+        assert_eq!(issues(&document), vec![expected.to_owned()], "for {value}");
+    }
+}
+
 /// The shape walk's one finding for a wrong type, which is all such a document gets.
 fn shape_only(path: &str, got: &str) -> Vec<String> {
     vec![format!("{path}: Expected number, got {got}")]
@@ -772,6 +867,27 @@ fn accepts_a_well_formed_http_target() {
         "    targets:\n      - id: w1\n        type: http\n        enabled: true\n        url: https://a.example/hook\n",
     );
     assert_eq!(issues(&document), Vec::<String>::new());
+}
+
+#[test]
+fn nip05_proxy_rules() {
+    for patch in [
+        "nip05:\n  mode: enabled\n  proxy: disabled\n",
+        "nip05:\n  mode: enabled\n  proxy: pin\n",
+        "nip05:\n  mode: enabled\n  proxy: null\n",
+        "nip05:\n  mode: enabled\n",
+    ] {
+        assert_eq!(issues(&patched(patch)), Vec::<String>::new(), "{patch}");
+    }
+
+    assert_eq!(
+        issues(&patched("nip05:\n  mode: enabled\n  proxy: env\n")),
+        vec!["nip05.proxy: proxy must be disabled or pin"]
+    );
+    assert_eq!(
+        issues(&patched("nip05:\n  mode: enabled\n  proxy: 5\n")),
+        vec!["nip05.proxy: Expected string, got number"]
+    );
 }
 
 #[test]

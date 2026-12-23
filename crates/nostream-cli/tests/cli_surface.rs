@@ -1073,6 +1073,190 @@ fn a_json_settings_failure_takes_the_envelope() {
     }
 }
 
+/// `config set --validate`'s rejection list renders each finding escaped, so a key carrying a
+/// newline stays one physical line instead of forging a second one (#1473, ADR 0022 D4). The
+/// fixture is the newline-bearing key `config_cli.rs` uses on `config validate`'s sibling
+/// writer.
+#[test]
+fn config_set_escapes_a_newline_bearing_key() {
+    let work = Work::new();
+    let config = work.path().join("config");
+    fs::create_dir_all(&config).expect("the config directory");
+    fs::write(
+        config.join("settings.yaml"),
+        "eventStore:\n  \"back\\nend\": lmdb\n",
+    )
+    .expect("the settings write");
+    let env = [("NOSTR_CONFIG_DIR", config.to_str().expect("a utf-8 path"))];
+
+    let output = run_env(
+        work.path(),
+        &["config", "set", "info.name", "changed"],
+        &env,
+    );
+    let reported = stderr(&output);
+    assert_eq!(code(&output), 1, "{reported}");
+    let lines: Vec<&str> = reported.trim().lines().collect();
+    assert_eq!(lines.len(), 2, "the header and one finding: {reported:?}");
+    assert_eq!(lines[0], "Config update rejected by validation:");
+    assert_eq!(lines[1], "- eventStore.back\\nend: Unknown setting key");
+    assert!(
+        !lines[1].chars().any(char::is_control),
+        "no raw control character: {reported:?}"
+    );
+    assert!(
+        !lines[1].contains("back\\\\nend"),
+        "the escape is not doubled: {reported:?}"
+    );
+}
+
+/// A crafted newline, ESC and bidi override in `config set`'s path argument reaches the
+/// `PathError` writer once, on one physical line (#1536, ADR 0022 D4).
+#[test]
+fn config_set_escapes_a_control_bearing_bad_path_once() {
+    let work = Work::new();
+    let config = work.path().join("config");
+    fs::create_dir_all(&config).expect("the config directory");
+    let env = [("NOSTR_CONFIG_DIR", config.to_str().expect("a utf-8 path"))];
+    let path = "info.bad\n\u{1b}[31m\u{202e}name";
+
+    let output = run_env(work.path(), &["config", "set", path, "changed"], &env);
+    let reported = stderr(&output);
+    assert_eq!(code(&output), 1, "{reported}");
+    let lines: Vec<&str> = reported.trim().lines().collect();
+    assert_eq!(lines.len(), 1, "one physical line: {reported:?}");
+    let line = lines[0];
+    assert!(line.contains("bad\\n"), "the newline is escaped: {line:?}");
+    assert!(
+        !line.contains("bad\\\\n"),
+        "the escape is not doubled: {line:?}"
+    );
+    assert!(line.contains("\\u{1b}"), "the ESC is escaped: {line:?}");
+    assert!(
+        line.contains("\\u{202e}"),
+        "the bidi override is escaped: {line:?}"
+    );
+    assert!(
+        !line.chars().any(char::is_control),
+        "no raw control character: {line:?}"
+    );
+    assert!(!line.contains('\u{202e}'), "no raw bidi override: {line:?}");
+}
+
+/// `config set` against an unreadable settings file and a failed save both render the
+/// `ConfigError` escaped once, on one physical line (#1536, ADR 0022 D4).
+#[test]
+fn config_set_escapes_control_bearing_config_errors_once() {
+    let work = Work::new();
+    let control = "cfg\n\u{1b}[31m\u{202e}";
+    let check = |output: Output, prefix: &str| {
+        let reported = stderr(&output);
+        assert_eq!(code(&output), 1, "{reported}");
+        let lines: Vec<&str> = reported.trim().lines().collect();
+        assert_eq!(lines.len(), 1, "one physical line: {reported:?}");
+        let line = lines[0];
+        assert!(line.starts_with(prefix), "{prefix:?} missing: {line:?}");
+        assert!(line.contains("cfg\\n"), "the newline is escaped: {line:?}");
+        assert!(
+            !line.contains("cfg\\\\n"),
+            "the escape is not doubled: {line:?}"
+        );
+        assert!(line.contains("\\u{1b}"), "the ESC is escaped: {line:?}");
+        assert!(
+            line.contains("\\u{202e}"),
+            "the bidi override is escaped: {line:?}"
+        );
+        assert!(
+            !line.chars().any(char::is_control),
+            "no raw control character: {line:?}"
+        );
+        assert!(!line.contains('\u{202e}'), "no raw bidi override: {line:?}");
+    };
+
+    // An unreadable file: `settings.yaml` is a directory, so loading reports `NotAFile`.
+    let unreadable = work.path().join(control);
+    fs::create_dir_all(unreadable.join("settings.yaml")).expect("the settings.yaml directory");
+    let env = [(
+        "NOSTR_CONFIG_DIR",
+        unreadable.to_str().expect("a utf-8 path"),
+    )];
+    check(
+        run_env(
+            work.path(),
+            &["config", "set", "info.name", "changed"],
+            &env,
+        ),
+        "Error: ",
+    );
+
+    // A failed save: `backups` is a file, so `save_with_backup` reports `Write` with the path.
+    let unsavable = work.path().join("unsavable").join(control);
+    fs::create_dir_all(&unsavable).expect("the unsavable config directory");
+    fs::write(unsavable.join("settings.yaml"), "info:\n  name: Example\n")
+        .expect("the settings write");
+    fs::write(unsavable.join("backups"), "not a directory").expect("the backups file");
+    let env = [(
+        "NOSTR_CONFIG_DIR",
+        unsavable.to_str().expect("a utf-8 path"),
+    )];
+    check(
+        run_env(
+            work.path(),
+            &["config", "set", "info.name", "changed"],
+            &env,
+        ),
+        "failed to write ",
+    );
+}
+
+/// A failure line from `settings_failure` renders the escaped `ConfigError`: a `--config-dir`,
+/// `--config` or `NOSTR_CONFIG_DIR` whose path carries a newline stays one physical line
+/// (#1473, ADR 0022 D4).
+#[test]
+fn a_settings_failure_escapes_a_newline_bearing_path() {
+    let work = Work::new();
+    let directory = work.path().join("back\nend");
+    // A directory where `settings.yaml` belongs: `NotAFile`, whose message carries the path.
+    fs::create_dir_all(directory.join("settings.yaml")).expect("the settings.yaml directory");
+    let config_dir = directory.to_str().expect("a utf-8 path");
+    let missing = work.path().join("back\nend.yaml");
+    let config_file = missing.to_str().expect("a utf-8 path");
+
+    let check = |output: Output| {
+        let reported = stderr(&output);
+        assert_eq!(code(&output), 1, "{reported}");
+        let lines: Vec<&str> = reported.trim().lines().collect();
+        assert_eq!(lines.len(), 1, "one physical line: {reported:?}");
+        let line = lines[0];
+        assert!(line.starts_with("Error: "), "{line:?}");
+        assert!(line.contains("back\\nend"), "the path is escaped: {line:?}");
+        assert!(
+            !line.chars().any(char::is_control),
+            "no raw control character: {line:?}"
+        );
+        assert!(
+            !line.contains("back\\\\nend"),
+            "the escape is not doubled: {line:?}"
+        );
+    };
+
+    check(run_env(
+        work.path(),
+        &["config", "validate", "--config-dir", config_dir],
+        &[],
+    ));
+    check(run_env(
+        work.path(),
+        &["config", "validate", "--config", config_file],
+        &[],
+    ));
+    check(run_env(
+        work.path(),
+        &["info"],
+        &[("NOSTR_CONFIG_DIR", config_dir)],
+    ));
+}
+
 /// A write that fails is the write's failure, not a panic. `/dev/full` answers `ENOSPC` to every
 /// write; `println!`/`eprintln!` turned that into exit 101 with a backtrace where the message
 /// belonged — the defect round 2 measured on `--version` and on every error line — and a page
@@ -1888,66 +2072,88 @@ fn the_invite_json_failures_carry_the_envelope() {
 }
 
 #[test]
-fn ac32_info_self_is_hex_or_npub_and_a_bad_npub_is_refused() {
+fn ac32_invite_create_records_the_derived_signing_key() {
     let (work, config, data) = info_work();
-    let npub = "npub1yt5qf5nw694k3k6jt8ncgj0fdk4463jv3arshk37kxnsgeljc7fsmhwffw";
-    let hex = "22e804d26ed16b68db5259e78449e96dab5d464c8f470bda3eb1a70467f2c793";
+    let key = "01".repeat(32);
+    let other = "22e804d26ed16b68db5259e78449e96dab5d464c8f470bda3eb1a70467f2c793";
+    let expected = nostream_core::crypto::public_key(&[0x01; 32])
+        .expect("the public key derives")
+        .to_string();
 
-    for (value, expected) in [
-        (npub.to_owned(), Some(hex.to_owned())),
-        (hex.to_uppercase(), Some(hex.to_owned())),
-        ("replace-with-your-pubkey-in-hex".to_owned(), None),
-    ] {
-        fs::write(
-            config_path(Path::new(&config)),
-            format!("eventStore:\n  backend: lmdb\ninfo:\n  self: \"{value}\"\n"),
-        )
-        .expect("the settings write");
+    let settings = |self_| match self_ {
+        Some(value) => format!("eventStore:\n  backend: lmdb\ninfo:\n  self: \"{value}\"\n"),
+        None => "eventStore:\n  backend: lmdb\n".to_owned(),
+    };
+    let write = |self_| {
+        fs::write(config_path(Path::new(&config)), settings(self_)).expect("the settings write");
+    };
 
-        let output = run_env(
-            work.path(),
-            &["invite", "create", "--json", "--data-dir", &data],
-            &[("NOSTR_CONFIG_DIR", &config)],
-        );
-        assert_eq!(code(&output), 0, "{value}: {}", stderr(&output));
-        let payload: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("JSON");
-        assert_eq!(
-            payload["createdBy"].as_str().map(str::to_owned),
-            expected,
-            "{value}"
-        );
-    }
-
-    fs::write(
-        config_path(Path::new(&config)),
-        "eventStore:\n  backend: lmdb\ninfo:\n  self: \"npub1invalid\"\n",
-    )
-    .expect("the settings write");
-
-    // AC32's bytes: the thrown failure, prefixed, at exit 1. The invocation names no `--json`,
-    // which is the class the criterion pins.
+    // C1: default settings, a key set, `--json` — the invite names the derived key.
+    write(None);
     let output = run_env(
         work.path(),
-        &["invite", "create", "--data-dir", &data],
-        &[("NOSTR_CONFIG_DIR", &config)],
+        &["invite", "create", "--json", "--data-dir", &data],
+        &[("NOSTR_CONFIG_DIR", &config), ("RELAY_PRIVATE_KEY", &key)],
     );
-    assert_eq!(code(&output), 1);
-    assert_eq!(
-        stderr(&output),
-        "Error: info.self npub did not decode to a 32-byte pubkey\n"
-    );
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let payload: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("JSON");
+    assert_eq!(payload["createdBy"], expected, "{}", stdout(&output));
 
-    // The same failure under `--json` is the envelope, with the class's code (R3).
+    // C2: a valid `info.self` that differs from the key changes nothing.
+    write(Some(other));
+    let output = run_env(
+        work.path(),
+        &["invite", "create", "--json", "--data-dir", &data],
+        &[("NOSTR_CONFIG_DIR", &config), ("RELAY_PRIVATE_KEY", &key)],
+    );
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let payload: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("JSON");
+    assert_eq!(payload["createdBy"], expected, "{}", stdout(&output));
+
+    // C3: no key source at all — the mint still succeeds and records no key.
+    write(None);
     let output = run_env(
         work.path(),
         &["invite", "create", "--json", "--data-dir", &data],
         &[("NOSTR_CONFIG_DIR", &config)],
     );
-    assert_eq!(code(&output), 1);
-    assert_eq!(
-        stderr(&output),
-        "{\"error\":{\"message\":\"info.self npub did not decode to a 32-byte pubkey\",\"code\":1}}\n"
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let payload: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("JSON");
+    assert_eq!(payload["createdBy"], serde_json::Value::Null);
+
+    // C4: `info.self` alone is not a fallback — no key source, no identity.
+    write(Some(other));
+    let output = run_env(
+        work.path(),
+        &["invite", "create", "--json", "--data-dir", &data],
+        &[("NOSTR_CONFIG_DIR", &config)],
     );
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let payload: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("JSON");
+    assert_eq!(payload["createdBy"], serde_json::Value::Null);
+
+    // C5: an `info.self` the old path refused no longer fails the mint — it is not read
+    // here, and its enforcement stays daemon-side (`subscribe.rs`).
+    write(Some("npub1invalid"));
+    let output = run_env(
+        work.path(),
+        &["invite", "create", "--json", "--data-dir", &data],
+        &[("NOSTR_CONFIG_DIR", &config), ("RELAY_PRIVATE_KEY", &key)],
+    );
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let payload: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("JSON");
+    assert_eq!(payload["createdBy"], expected, "{}", stdout(&output));
+
+    let output = run_env(
+        work.path(),
+        &["invite", "create", "--data-dir", &data],
+        &[("NOSTR_CONFIG_DIR", &config), ("RELAY_PRIVATE_KEY", &key)],
+    );
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    // The human form never prints the key (`invite.ts` printed the code, uses and
+    // expires only): the derivation is pinned by the JSON above, and this run proves the
+    // malformed `info.self` no longer refuses the plain path either.
+    assert_eq!(stdout(&output).lines().count(), 3, "{}", stdout(&output));
 }
 
 /// The `settings.yaml` a `NOSTR_CONFIG_DIR` holds.
@@ -2216,6 +2422,8 @@ fn ac38_the_two_compressed_shapes() {
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     let bytes = fs::read(&gz).expect("the export writes");
     assert_eq!(&bytes[..2], &[0x1f, 0x8b], "the gzip magic");
+    let gzip_rows = std::io::read_to_string(flate2::read::GzDecoder::new(&bytes[..]))
+        .expect("the gzip export decompresses");
     let printed = stdout(&output);
     assert!(printed.contains("using gzip compression"), "{printed}");
     assert!(printed.contains("Size: "), "{printed}");
@@ -2233,7 +2441,7 @@ fn ac38_the_two_compressed_shapes() {
             "--data-dir",
             &data,
         ],
-        &[("NOSTR_CONFIG_DIR", &config)],
+        &[("NOSTR_CONFIG_DIR", &config), ("NOSTREAM_XZ_THREADS", "2")],
     );
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     let bytes = fs::read(&xz).expect("the export writes");
@@ -2242,6 +2450,13 @@ fn ac38_the_two_compressed_shapes() {
         &[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00],
         "the xz magic"
     );
+    let xz_rows = std::io::read_to_string(xz2::read::XzDecoder::new(&bytes[..]))
+        .expect("the xz export decompresses");
+    assert_eq!(xz_rows, gzip_rows);
+    assert_eq!(bytes[7], xz2::stream::Check::Crc64 as u8, "the xz check");
+    // After the 12-byte stream header, liblzma's threaded encoder sets both size bits
+    // in the first block's flags, even on hosts limited to one worker.
+    assert_eq!(bytes[13] & 0xc0, 0xc0, "both block sizes are present");
     assert!(stdout(&output).contains("using xz compression"));
 
     let output = run_env(

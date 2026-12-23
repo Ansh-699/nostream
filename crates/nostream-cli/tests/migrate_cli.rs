@@ -13,6 +13,7 @@
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::process::Command;
 use std::sync::Mutex;
@@ -31,10 +32,11 @@ use nostream_storage::migration::{
 };
 use nostream_storage::repositories::{
     DeliveryLogEntry, DeliveryLogFilters, DvmJob, DvmJobRepository, DvmJobStatus, EventRecord,
-    EventRepository, InviteCode, InviteCodeRepository, Invoice, InvoiceRepository, InvoiceStatus,
-    InvoiceUnit, NewReport, Nip05Verification, Nip05VerificationRepository,
+    EventRepository, InviteCode, InviteCodeRepository, Invoice, InvoicePurpose, InvoiceRepository,
+    InvoiceStatus, InvoiceUnit, NewReport, Nip05Verification, Nip05VerificationRepository,
     NotificationDeliveryLogRepository, NotificationDeliveryStatus, NotificationTargetType,
-    OutboxMessage, OutboxStatus, Report, ReportRepository, ReportType, StorageFuture, User,
+    OutboxMessage, OutboxStatus, PeeringPayment, PeeringPaymentDirection, PeeringPaymentRepository,
+    PeeringPaymentStatus, Report, ReportRepository, ReportType, StorageFuture, User,
     UserRepository, collect_records,
 };
 
@@ -128,6 +130,9 @@ fn invoice(seed: u8) -> Invoice {
         } else {
             InvoiceStatus::Completed
         },
+        purpose: InvoicePurpose::Admission,
+        term_amount_msats: None,
+        term_period_seconds: None,
         description: "an invoice".to_owned(),
         confirmed_at: (!pending).then(|| at(50)),
         expires_at: Some(at(60)),
@@ -184,6 +189,37 @@ fn delivery_log(seed: u8) -> DeliveryLogEntry {
     }
 }
 
+/// Three rows across the seller/buyer split and statuses the sweep index distinguishes.
+fn peering_payment(seed: u8) -> PeeringPayment {
+    let buy = seed == 2;
+    let renewal = seed == 3;
+    PeeringPayment {
+        peer_pubkey: pubkey(40 + seed),
+        direction: if buy {
+            PeeringPaymentDirection::Buy
+        } else {
+            PeeringPaymentDirection::Sell
+        },
+        status: if renewal {
+            PeeringPaymentStatus::RenewalPending
+        } else {
+            PeeringPaymentStatus::Active
+        },
+        current_invoice_id: Some(format!("payment-invoice-{seed}")),
+        renewal_invoice_id: renewal.then(|| format!("renewal-invoice-{seed}")),
+        period_start: Some(at(200)),
+        period_end: Some(at(300 + i64::from(seed) * 10)),
+        term_amount_msats: Some(21_000),
+        term_period_seconds: Some(2_592_000),
+        last_settled_invoice_id: Some(format!("settled-invoice-{seed}")),
+        last_settled_at: Some(at(210)),
+        last_checked_at: Some(at(220)),
+        last_error: None,
+        created_at: at(i64::from(seed)),
+        updated_at: at(230),
+    }
+}
+
 fn report(seed: u8) -> Report {
     Report {
         id: i32::from(seed),
@@ -223,6 +259,7 @@ fn source_rows() -> Vec<MigrationRow> {
         rows.push(MigrationRow::Nip05Verification(nip05(seed)));
         rows.push(MigrationRow::DeliveryLogEntry(delivery_log(seed)));
         rows.push(MigrationRow::OutboxMessage(outbox(seed)));
+        rows.push(MigrationRow::PeeringPayment(peering_payment(seed)));
         rows.push(MigrationRow::Report(report(seed)));
         rows.push(MigrationRow::User(user(seed)));
     }
@@ -246,9 +283,14 @@ fn rows_of(rows: &[MigrationRow], table: MigratedTable) -> Vec<MigrationRow> {
 /// A source that serves a fixed row set, in key order, and records every call it is asked for.
 struct StubSource {
     rows: Vec<MigrationRow>,
-    /// The ordinal of the call that answers `Err`, if any.
+    /// The ordinal of the read call that answers `Err`, if any.
     fail_at: Option<usize>,
+    /// A table whose page is cut short while rows remain, and the rows it serves.
+    short_at: Option<(MigratedTable, usize)>,
+    /// A table whose count answers `Err`, if any.
+    fail_count: Option<MigratedTable>,
     calls: Mutex<Vec<(MigratedTable, Option<Vec<u8>>)>>,
+    counts: Mutex<Vec<MigratedTable>>,
 }
 
 impl StubSource {
@@ -256,7 +298,10 @@ impl StubSource {
         Self {
             rows,
             fail_at: None,
+            short_at: None,
+            fail_count: None,
             calls: Mutex::new(Vec::new()),
+            counts: Mutex::new(Vec::new()),
         }
     }
 
@@ -267,8 +312,29 @@ impl StubSource {
         }
     }
 
+    fn short(rows: Vec<MigrationRow>, table: MigratedTable, served: usize) -> Self {
+        Self {
+            short_at: Some((table, served)),
+            ..Self::new(rows)
+        }
+    }
+
+    fn failing_count(rows: Vec<MigrationRow>, table: MigratedTable) -> Self {
+        Self {
+            fail_count: Some(table),
+            ..Self::new(rows)
+        }
+    }
+
     fn calls(&self) -> Vec<(MigratedTable, Option<Vec<u8>>)> {
         self.calls
+            .lock()
+            .expect("the counter is not poisoned")
+            .clone()
+    }
+
+    fn counts(&self) -> Vec<MigratedTable> {
+        self.counts
             .lock()
             .expect("the counter is not poisoned")
             .clone()
@@ -276,6 +342,21 @@ impl StubSource {
 }
 
 impl MigrationSource for StubSource {
+    fn count_rows<'a>(&'a self, table: MigratedTable) -> StorageFuture<'a, u64> {
+        Box::pin(async move {
+            self.counts
+                .lock()
+                .expect("the counter is not poisoned")
+                .push(table);
+            if self.fail_count == Some(table) {
+                return Err(StorageError::InvalidArgument {
+                    message: "the stub's count failed",
+                });
+            }
+            Ok(rows_of(&self.rows, table).len() as u64)
+        })
+    }
+
     fn read_batch<'a>(
         &'a self,
         table: MigratedTable,
@@ -299,6 +380,11 @@ impl MigrationSource for StubSource {
                 rows.retain(|row| row.key().as_slice() > after);
             }
             rows.truncate(limit);
+            if let Some((short_table, served)) = self.short_at
+                && table == short_table
+            {
+                rows.truncate(served);
+            }
             Ok(rows)
         })
     }
@@ -316,15 +402,74 @@ fn options(directory: &std::path::Path, batch_size: usize) -> MigrateOptions {
     }
 }
 
+/// The 30 named databases of a store written before peering payments were added.
+const LEGACY_DATABASE_NAMES: [&str; 30] = [
+    "events",
+    "events_by_created_at",
+    "events_by_author",
+    "events_deleted",
+    "events_expiring",
+    "replaceable",
+    "tags",
+    "users",
+    "invoices",
+    "invoices_pending",
+    "nip05_verifications",
+    "nip05_by_last_checked_at",
+    "invite_codes",
+    "invite_codes_by_created_at",
+    "invite_codes_by_expires_at",
+    "dvm_jobs",
+    "dvm_jobs_by_status_created_at",
+    "reports",
+    "reports_by_event_id",
+    "reports_actionable_by_created_at",
+    "reports_actionable_event",
+    "reports_actionable_pubkey",
+    "notification_outbox",
+    "outbox_by_status_created_at",
+    "outbox_by_status_updated_at",
+    "notification_delivery_log",
+    "delivery_log_by_created_at",
+    "delivery_log_by_outbox",
+    "events_by_term",
+    "meta",
+];
+
+/// Writes an LMDB store with the pre-peering named-database set, then closes it completely so
+/// the test can later open it read-only through a separate process or writable in-process.
+fn write_legacy_store_without_peering_databases(directory: &std::path::Path) {
+    let store = nostream_storage::backend::store_dir(directory);
+    let environment =
+        nostream_storage::LmdbEnv::open(&store, nostream_storage::lmdb::LMDB_MAP_SIZE)
+            .expect("the legacy store opens");
+    {
+        let mut transaction = environment
+            .env()
+            .write_txn()
+            .expect("the legacy write transaction opens");
+        for name in LEGACY_DATABASE_NAMES {
+            environment
+                .env()
+                .create_database::<Bytes, Bytes>(&mut transaction, Some(name))
+                .expect("a legacy named database creates");
+        }
+        transaction.commit().expect("the legacy schema commits");
+    }
+    let env = environment.env().clone();
+    drop(environment);
+    env.prepare_for_closing().wait();
+}
+
 fn manifest_bytes(directory: &std::path::Path) -> Vec<u8> {
     std::fs::read(directory.join("migration-manifest.json")).expect("the manifest is written")
 }
 
-/// The manifest of the shape R6 writes: nine entries, `rows: 0`, the zero checksum, `after: ""`,
-/// and `complete` as the caller asks.
+/// The manifest of the shape R6 writes: ten entries carrying `rows: 0`, a defaulted
+/// `source_rows`, the zero checksum, `after: ""`, and `complete` as the caller asks.
 fn write_manifest_fixture(directory: &std::path::Path, complete: bool) {
     let manifest = json!({
-        "format": 1,
+        "format": 3,
         "not_migrated": MigratedTable::NOT_MIGRATED,
         "tables": MigratedTable::ALL
             .iter()
@@ -422,7 +567,7 @@ async fn a_clean_run_copies_every_table_and_a_second_run_writes_nothing() {
     assert_eq!(output.exit_code, 0);
 
     let written = manifest(directory.path());
-    assert_eq!(written["format"], 1);
+    assert_eq!(written["format"], 3);
     assert_eq!(
         written["not_migrated"],
         json!(["event_tags", "user_subscriptions"])
@@ -430,10 +575,11 @@ async fn a_clean_run_copies_every_table_and_a_second_run_writes_nothing() {
     let tables = written["tables"]
         .as_object()
         .expect("the manifest names tables");
-    assert_eq!(tables.len(), 9, "one entry per migrated table");
+    assert_eq!(tables.len(), 10, "one entry per migrated table");
     for table in MigratedTable::ALL {
         let entry = &tables[table.name()];
         assert_eq!(entry["rows"], 3, "{} rows", table.name());
+        assert_eq!(entry["source_rows"], 3, "{} source rows", table.name());
         assert_eq!(entry["complete"], true, "{} is complete", table.name());
     }
 
@@ -524,6 +670,21 @@ async fn a_clean_run_copies_every_table_and_a_second_run_writes_nothing() {
         vec![delivery_log(1).id, delivery_log(2).id, delivery_log(3).id]
     );
 
+    assert_eq!(
+        PeeringPaymentRepository::find_by_peer(&target, &peering_payment(1).peer_pubkey)
+            .await
+            .expect("the peering payment reads")
+            .expect("the seller payment is stored"),
+        peering_payment(1)
+    );
+    assert_eq!(
+        PeeringPaymentRepository::find_due_for_renewal(&target, at(400), 10, None)
+            .await
+            .expect("the peering sweep reads"),
+        vec![peering_payment(1), peering_payment(3)],
+        "the migrated sweep index answers the same page as the rows"
+    );
+
     // The second run: a source that would answer rows and counts its calls.
     let counting = StubSource::new(Vec::new());
     let before = manifest_bytes(directory.path());
@@ -541,6 +702,11 @@ async fn a_clean_run_copies_every_table_and_a_second_run_writes_nothing() {
         counting.calls().len(),
         0,
         "the second run never asked the source for a row"
+    );
+    assert_eq!(
+        counting.counts().len(),
+        0,
+        "the second run never asked the source for a count"
     );
     assert_eq!(
         manifest_bytes(directory.path()),
@@ -564,8 +730,10 @@ async fn a_clean_run_copies_every_table_and_a_second_run_writes_nothing() {
         usage,
         "the store was not written"
     );
-    assert!(
-        output_text(out).contains("Verified 9 tables"),
+    assert_eq!(
+        output_text(out),
+        "Verified 10 tables, 30 rows: the store matches the manifest, and the copy read every \
+         source row\n",
         "the second run verified rather than short-circuiting"
     );
 
@@ -585,6 +753,245 @@ async fn a_clean_run_copies_every_table_and_a_second_run_writes_nothing() {
     .await
     .expect("a report is created");
     assert_eq!(created.id, 4, "the migrated ids raised the sequence");
+}
+
+// ---------------------------------------------------------------------------------------
+// D13: the copy reports progress as it goes.
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_copy_over_two_tables_prints_progress_before_the_closing_lines() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let target = LmdbBackend::open(directory.path())
+        .await
+        .expect("the store opens");
+    let all = source_rows();
+    let dvm = rows_of(&all, MigratedTable::DvmJobs);
+    let events = rows_of(&all, MigratedTable::Events);
+    let j1 = hex::encode(dvm[0].key());
+    let j2 = hex::encode(dvm[1].key());
+    let e1 = hex::encode(events[0].key());
+    let e2 = hex::encode(events[1].key());
+    let mut rows = dvm[..2].to_vec();
+    rows.extend(events[..2].iter().cloned());
+    let options = options(directory.path(), 1);
+
+    let mut out = Vec::new();
+    migrate::migrate_with(
+        &StubSource::new(rows),
+        &target,
+        &options.target,
+        &options,
+        &mut out,
+    )
+    .await
+    .expect("the copy succeeds");
+
+    let text = output_text(out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines.len(),
+        16,
+        "twelve progress lines and then the four closing lines"
+    );
+    assert_eq!(lines[0], format!("dvm_jobs: 1/2 rows, after {j1}"));
+    assert_eq!(lines[1], format!("dvm_jobs: 2/2 rows, after {j2}"));
+    assert_eq!(lines[2], format!("events: 1/2 rows, after {e1}"));
+    assert_eq!(lines[3], format!("events: 2/2 rows, after {e2}"));
+    assert_eq!(
+        &lines[4..12],
+        &[
+            "invite_codes: 0/0 rows, after none",
+            "invoices: 0/0 rows, after none",
+            "nip05_verifications: 0/0 rows, after none",
+            "notification_delivery_log: 0/0 rows, after none",
+            "notification_outbox: 0/0 rows, after none",
+            "peering_payments: 0/0 rows, after none",
+            "reports: 0/0 rows, after none",
+            "users: 0/0 rows, after none",
+        ],
+        "the eight empty tables each report once"
+    );
+    assert!(
+        lines[12].starts_with("Migrated 4 rows in ") && lines[12].ends_with(" ms"),
+        "{}",
+        lines[12]
+    );
+    assert!(
+        lines[13].starts_with("Events throughput: ") && lines[13].ends_with(" events/s"),
+        "{}",
+        lines[13]
+    );
+    assert_eq!(
+        lines[14],
+        format!(
+            "Store: {}",
+            std::fs::canonicalize(directory.path().join("lmdb"))
+                .expect("the store exists")
+                .display()
+        )
+    );
+    assert_eq!(lines[15], "Migration total: 4 rows (4 this run)");
+    assert!(
+        !text.lines().any(|line| line.starts_with("Resuming ")),
+        "a fresh run resumes nothing"
+    );
+    assert!(text.ends_with('\n'), "the total line ends the stream");
+}
+
+#[tokio::test]
+async fn an_invite_code_cursor_is_never_printed() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let target = LmdbBackend::open(directory.path())
+        .await
+        .expect("the store opens");
+    let options = options(directory.path(), 1);
+
+    let mut out = Vec::new();
+    migrate::migrate_with(
+        &StubSource::new(source_rows()),
+        &target,
+        &options.target,
+        &options,
+        &mut out,
+    )
+    .await
+    .expect("the copy succeeds");
+
+    let text = output_text(out);
+    let invite_lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("invite_codes: "))
+        .collect();
+    assert_eq!(
+        invite_lines.len(),
+        2,
+        "the first batch and the completing read"
+    );
+    assert_eq!(invite_lines[0], "invite_codes: 1/3 rows, after redacted");
+    assert_eq!(invite_lines[1], "invite_codes: 3/3 rows, after redacted");
+
+    for seed in 1..=3 {
+        let code = invite(seed).code;
+        assert!(
+            !text.contains(hex::encode(code.as_bytes()).as_str()),
+            "the invite code's hex reached the output: {code}"
+        );
+        assert!(
+            !text.contains(code.as_str()),
+            "the invite code itself reached the output: {code}"
+        );
+    }
+
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines.len(),
+        24,
+        "twenty progress lines and then the four closing lines"
+    );
+    assert!(
+        lines[20].starts_with("Migrated 30 rows in "),
+        "{}",
+        lines[18]
+    );
+    assert!(
+        lines[21].starts_with("Events throughput: "),
+        "{}",
+        lines[19]
+    );
+    assert!(lines[22].starts_with("Store: "), "{}", lines[20]);
+    assert_eq!(lines[23], "Migration total: 30 rows (30 this run)");
+
+    assert_eq!(
+        manifest(directory.path())["tables"]["invite_codes"]["after"],
+        hex::encode(invite(3).code.as_bytes()),
+        "the redaction is in the output only; the manifest still records the real cursor"
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_invite_code_table_redacts_its_resumed_cursor() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let target = LmdbBackend::open(directory.path())
+        .await
+        .expect("the store opens");
+    let options = options(directory.path(), 1);
+
+    // The interrupted run: dvm_jobs (empty) and events complete, then the seventh read fails
+    // after invite_codes' first row. The tables after it are never reached.
+    let all = source_rows();
+    let mut partial = rows_of(&all, MigratedTable::Events);
+    partial.extend(rows_of(&all, MigratedTable::InviteCodes));
+    let error = migrate::migrate_with(
+        &StubSource::failing_at(partial, 6),
+        &target,
+        &options.target,
+        &options,
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("the seventh read fails");
+    assert!(matches!(error, nostream_cli::CliError::MigrateResumable(_)));
+    let interrupted = manifest(directory.path());
+    assert_eq!(interrupted["tables"]["invite_codes"]["rows"], 1);
+    assert_eq!(interrupted["tables"]["invite_codes"]["complete"], false);
+
+    // The resumed run over the full source: the six tables the interrupted run never reached are
+    // incomplete, so it copies them too; `events` is complete and skipped, and its rows stay in
+    // the manifest's total.
+    let resumed = StubSource::new(source_rows());
+    let mut out = Vec::new();
+    migrate::migrate_with(&resumed, &target, &options.target, &options, &mut out)
+        .await
+        .expect("the resumed run succeeds");
+
+    let text = output_text(out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines.len(),
+        20,
+        "a resume line, fifteen progress lines and the four closing lines"
+    );
+    assert_eq!(
+        lines[0], "Resuming invite_codes from 1/3 rows, after redacted",
+        "the resumed cursor is redacted on the resume line too"
+    );
+    assert_eq!(lines[1], "invite_codes: 3/3 rows, after redacted");
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("invite_codes: "))
+            .count(),
+        1,
+        "the batches writing the second and third codes print nothing"
+    );
+    assert!(
+        !text.contains(hex::encode(invite(1).code.as_bytes()).as_str()),
+        "the cursor the run resumed from reached the output"
+    );
+    assert!(
+        !text.contains("code-"),
+        "no invite code, and no prefix of one, reached the output"
+    );
+    assert!(
+        lines[16].starts_with("Migrated 23 rows in "),
+        "{}",
+        lines[16]
+    );
+    assert!(
+        lines[17].starts_with("Events throughput: "),
+        "{}",
+        lines[17]
+    );
+    assert!(lines[18].starts_with("Store: "), "{}", lines[18]);
+    assert_eq!(
+        lines[19], "Migration total: 27 rows (23 this run)",
+        "the total includes events' 3 rows, which this run never visited"
+    );
+    assert_eq!(
+        manifest(directory.path())["tables"]["invite_codes"]["after"],
+        hex::encode(invite(3).code.as_bytes()),
+        "the manifest still records the real cursor after the resumed run"
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -627,8 +1034,8 @@ async fn an_interrupted_run_resumes_to_the_clean_run_manifest() {
     .await
     .expect_err("the second read fails");
     assert!(
-        matches!(error, nostream_cli::CliError::Migrate(_)),
-        "a migration failure is the variant `main` prints as `Migration failed:` and exits 1 for"
+        matches!(error, nostream_cli::CliError::MigrateResumable(_)),
+        "a failed copy during migration produces the resumable failure variant"
     );
     assert_eq!(
         error.to_string(),
@@ -664,6 +1071,33 @@ async fn an_interrupted_run_resumes_to_the_clean_run_manifest() {
     // 3. The resumed run lands on the clean run's manifest, byte for byte.
     assert_eq!(output.exit_code, 0);
     assert_eq!(manifest_bytes(directory.path()), clean);
+
+    // 4. The resumed run says which table it continues and from which cursor, and prints the
+    // manifest's total beside its own.
+    let text = output_text(out);
+    let resuming: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("Resuming "))
+        .collect();
+    assert_eq!(resuming.len(), 1, "one table records progress");
+    assert_eq!(
+        resuming[0],
+        format!(
+            "Resuming dvm_jobs from 1/3 rows, after {}",
+            hex::encode(dvm_job(1).id.as_bytes())
+        ),
+        "the resume line names the table, its counts and the cursor it continues from"
+    );
+    assert_eq!(
+        text.lines().next(),
+        Some(resuming[0]),
+        "the resume line comes before the first batch's"
+    );
+    assert_eq!(
+        text.lines().last(),
+        Some("Migration total: 30 rows (29 this run)"),
+        "the total is the manifest's, beside this run's, and ends the stream"
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -771,7 +1205,7 @@ async fn verify_accepts_the_runs_own_target_and_rejects_a_changed_row() {
         .await
         .expect("the verify runs");
     assert_eq!(output.exit_code, 0);
-    assert!(output_text(out).contains("Verified 9 tables"));
+    assert!(output_text(out).contains("Verified 10 tables"));
 
     // A same-length content change under the same key: the count cannot move.
     let mut changed = event_record(1, "hello");
@@ -811,6 +1245,61 @@ async fn verify_accepts_the_runs_own_target_and_rejects_a_changed_row() {
 }
 
 // ---------------------------------------------------------------------------------------
+// A source page that ends early is recorded as the source's count and refused by verify.
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_short_page_from_the_source_is_refused_by_verify() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let target = LmdbBackend::open(directory.path())
+        .await
+        .expect("the store opens");
+    // Three events in the source, of which the events table's first page serves one while more
+    // remain: the page is short, so the copy marks the table complete at one row.
+    let source = StubSource::short(source_rows(), MigratedTable::Events, 1);
+    let options = options(directory.path(), 1_000);
+
+    let mut out = Vec::new();
+    let output = migrate::migrate_with(&source, &target, &options.target, &options, &mut out)
+        .await
+        .expect("the copy runs");
+    assert_eq!(output.exit_code, 0, "the copy does not refuse a short read");
+
+    let written = manifest(directory.path());
+    let events = &written["tables"][MigratedTable::Events.name()];
+    assert_eq!(events["rows"], 1, "the short page is what was written");
+    assert_eq!(
+        events["source_rows"], 3,
+        "the source's own count is recorded"
+    );
+    assert_eq!(events["complete"], true, "the short page ends the table");
+    for table in MigratedTable::ALL {
+        if table == MigratedTable::Events {
+            continue;
+        }
+        let entry = &written["tables"][table.name()];
+        assert_eq!(entry["source_rows"], 3, "{} source rows", table.name());
+        assert_eq!(entry["rows"], 3, "{} rows", table.name());
+    }
+    assert_eq!(
+        source.counts(),
+        MigratedTable::ALL.to_vec(),
+        "the source was asked its count once per table, in the copy's order"
+    );
+
+    let mut out = Vec::new();
+    let output = migrate::verify_with(&target, &options.target, &options, &mut out)
+        .await
+        .expect("the verify runs");
+    assert_eq!(output.exit_code, 1, "the short copy does not verify");
+    assert_eq!(
+        output_text(out),
+        "[events] source 3 rows, target 1 rows\n",
+        "the store matches its manifest, and the source count is what fails"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
 // AC6: no manifest.
 // ---------------------------------------------------------------------------------------
 
@@ -829,6 +1318,44 @@ fn entries(path: &std::path::Path) -> Vec<(String, bool)> {
         .collect();
     entries.sort();
     entries
+}
+
+/// Every entry below `path`, recursively, with its relative path and bytes; a directory is
+/// recorded with no bytes so added or removed directories show up too. Sorting the map by path
+/// makes the snapshots deterministic, and descending into `lmdb/` catches a refusal that adds or
+/// rewrites a store file. `lmdb/lock.mdb` is left out: LMDB's read-only open is allowed to
+/// recreate or update that lock file, as ADR 0011 records.
+fn tree_snapshot(path: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+    fn walk(
+        base: &std::path::Path,
+        directory: &std::path::Path,
+        out: &mut BTreeMap<std::path::PathBuf, Vec<u8>>,
+    ) {
+        for entry in std::fs::read_dir(directory).expect("the directory reads") {
+            let entry = entry.expect("an entry reads");
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(base)
+                .expect("the entry is under the snapshot root")
+                .to_path_buf();
+            if relative == std::path::Path::new("lmdb").join("lock.mdb") {
+                continue;
+            }
+            let file_type = entry.file_type().expect("the entry's type");
+            if file_type.is_dir() {
+                out.insert(relative, Vec::new());
+                walk(base, &path, out);
+            } else if file_type.is_file() {
+                out.insert(relative, std::fs::read(&path).expect("the file reads"));
+            } else {
+                out.insert(relative, format!("special:{file_type:?}").into_bytes());
+            }
+        }
+    }
+
+    let mut snapshot = BTreeMap::new();
+    walk(path, path, &mut snapshot);
+    snapshot
 }
 
 // `run` builds a runtime of its own, so this test cannot be a `#[tokio::test]`: the async half
@@ -938,6 +1465,53 @@ fn verify_creates_nothing_and_rejects_a_target_with_no_store_or_no_manifest() {
 }
 
 // ---------------------------------------------------------------------------------------
+// A source that cannot answer its count stops the copy before the first page.
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_failing_source_count_stops_the_copy() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let target = LmdbBackend::open(directory.path())
+        .await
+        .expect("the store opens");
+    let usage = target
+        .map_usage()
+        .await
+        .expect("the usage reads")
+        .used_bytes;
+    // `dvm_jobs` is the first table, so a count that fails there leaves every later table
+    // untouched.
+    let source = StubSource::failing_count(source_rows(), MigratedTable::DvmJobs);
+    let options = options(directory.path(), 1_000);
+
+    let error = migrate::migrate_with(&source, &target, &options.target, &options, &mut Vec::new())
+        .await
+        .expect_err("a failed count stops the copy");
+    assert!(
+        matches!(error, nostream_cli::CliError::MigrateResumable(_)),
+        "a failed count is resumable like a failed read"
+    );
+    assert!(
+        error.to_string().contains(MigratedTable::DvmJobs.name()),
+        "the failure names the table: {error}"
+    );
+    assert_eq!(
+        source.calls().len(),
+        0,
+        "the count is asked before the table's first page"
+    );
+    assert_eq!(
+        target
+            .map_usage()
+            .await
+            .expect("the usage reads")
+            .used_bytes,
+        usage,
+        "nothing was written to the store"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
 // AC17: a crash between the first batch's commit and its manifest write.
 // ---------------------------------------------------------------------------------------
 
@@ -985,19 +1559,19 @@ async fn a_crash_between_the_first_batch_and_the_manifest_write_resumes_to_the_c
     .await
     .expect_err("the first read fails");
     assert!(
-        matches!(error, nostream_cli::CliError::Migrate(_)),
-        "a source failure is the variant `main` reports as `Migration failed:`"
+        matches!(error, nostream_cli::CliError::MigrateResumable(_)),
+        "a source failure during copy produces the resumable failure variant"
     );
 
     let fresh = manifest_bytes(crashed.path());
     let fresh: Value = serde_json::from_slice(&fresh).expect("the fresh manifest is json");
-    assert_eq!(fresh["format"], 1);
+    assert_eq!(fresh["format"], 3);
     assert_eq!(
         fresh["not_migrated"],
         json!(["event_tags", "user_subscriptions"])
     );
     let tables = fresh["tables"].as_object().expect("the tables object");
-    assert_eq!(tables.len(), 9, "one entry per table");
+    assert_eq!(tables.len(), 10, "one entry per table");
     for entry in tables.values() {
         assert_eq!(entry["rows"], 0);
         assert_eq!(entry["checksum"], "0".repeat(64));
@@ -1055,13 +1629,15 @@ fn indexed_event(index: u64) -> MigrationRow {
     MigrationRow::Event(record)
 }
 
-/// The two summary lines, parsed.
+/// The closing block, parsed: the three lines the run has always printed plus the migration's
+/// total. Read from the end of the stream, so the progress lines before them do not have to be
+/// counted, and a line landing after the total fails the last line's shape.
 fn summary(text: &str) -> (u64, u64, u64, String) {
-    let mut lines = text.lines();
-    let first = lines.next().expect("the rows line");
-    let second = lines.next().expect("the throughput line");
+    let mut lines = text.lines().rev();
+    let fourth = lines.next().expect("the migration total line");
     let third = lines.next().expect("the store line");
-    assert_eq!(lines.next(), None, "exactly three summary lines");
+    let second = lines.next().expect("the throughput line");
+    let first = lines.next().expect("the rows line");
 
     let (rows_text, rest) = first
         .strip_prefix("Migrated ")
@@ -1072,14 +1648,29 @@ fn summary(text: &str) -> (u64, u64, u64, String) {
         .strip_prefix("Events throughput: ")
         .and_then(|rest| rest.strip_suffix(" events/s"))
         .expect("the throughput line's shape");
-
     let store = third
         .strip_prefix("Store: ")
         .expect("the store line's shape")
         .to_owned();
+    let (migrated_text, this_run_text) = fourth
+        .strip_prefix("Migration total: ")
+        .and_then(|rest| rest.split_once(" rows ("))
+        .and_then(|(migrated, rest)| {
+            rest.strip_suffix(" this run)")
+                .map(|this_run| (migrated, this_run))
+        })
+        .expect("the migration total line's shape");
+
+    let rows: u64 = rows_text.parse().expect("a row count");
+    let _migrated: u64 = migrated_text.parse().expect("the migration's total");
+    assert_eq!(
+        this_run_text.parse::<u64>().expect("this run's count"),
+        rows,
+        "the total line's own count is the rows line's"
+    );
 
     (
-        rows_text.parse().expect("a row count"),
+        rows,
         ms_text.parse().expect("a millisecond count"),
         rate_text.parse().expect("a rate"),
         store,
@@ -1303,8 +1894,8 @@ async fn a_refused_row_stops_the_run_and_keeps_the_resume_point() {
     .await
     .expect_err("the refused key fails the batch");
     assert!(
-        matches!(error, nostream_cli::CliError::Migrate(_)),
-        "a migration failure is the variant `main` prints as `Migration failed:` and exits 1 for"
+        matches!(error, nostream_cli::CliError::MigrateResumable(_)),
+        "a refused row during copy produces the resumable failure variant"
     );
     assert!(
         error.to_string().starts_with("events: "),
@@ -1438,7 +2029,7 @@ async fn a_manifest_of_another_format_is_refused_before_anything_is_written() {
         .expect("the store opens");
     std::fs::write(
         directory.path().join("migration-manifest.json"),
-        br#"{"format":2,"not_migrated":[],"tables":{}}"#,
+        br#"{"format":1,"not_migrated":[],"tables":{}}"#,
     )
     .expect("the fixture manifest is written");
     let usage = target
@@ -1456,10 +2047,11 @@ async fn a_manifest_of_another_format_is_refused_before_anything_is_written() {
         &mut Vec::new(),
     )
     .await
-    .expect_err("format 2 is refused");
+    .expect_err("format 1 is refused");
     let message = error.to_string();
     assert!(message.contains("migration-manifest.json"), "{message}");
-    assert!(message.contains("format 2"), "{message}");
+    assert!(message.contains("format 1"), "{message}");
+    assert!(message.contains("reads and writes 3"), "{message}");
     assert_eq!(source.calls().len(), 0, "nothing was read");
     assert_eq!(
         target
@@ -1479,12 +2071,239 @@ async fn a_manifest_of_another_format_is_refused_before_anything_is_written() {
         &mut Vec::new(),
     )
     .await
-    .expect_err("format 2 is refused by verify too");
-    assert!(error.to_string().contains("format 2"), "{error}");
+    .expect_err("format 1 is refused by verify too");
+    assert!(error.to_string().contains("format 1"), "{error}");
+}
+
+// An old manifest whose entries carry no `source_rows` must reach the format refusal rather
+// than a serde `missing field` error that names no format.
+#[tokio::test]
+async fn an_old_manifest_without_a_source_count_is_refused_by_format() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let target = LmdbBackend::open(directory.path())
+        .await
+        .expect("the store opens");
+    let manifest = directory.path().join("migration-manifest.json");
+    let mut tables = serde_json::Map::new();
+    for table in MigratedTable::ALL {
+        tables.insert(
+            table.name().to_owned(),
+            json!({"rows": 0, "checksum": "0".repeat(64), "after": "", "complete": false}),
+        );
+    }
+    let fixture =
+        json!({"format": 1, "not_migrated": MigratedTable::NOT_MIGRATED, "tables": tables});
+    std::fs::write(
+        &manifest,
+        serde_json::to_vec(&fixture).expect("the fixture serialises"),
+    )
+    .expect("the fixture manifest is written");
+    let usage = target
+        .map_usage()
+        .await
+        .expect("the usage reads")
+        .used_bytes;
+
+    let source = StubSource::new(source_rows());
+    let options = options(directory.path(), 1_000);
+    let error = migrate::migrate_with(&source, &target, &options.target, &options, &mut Vec::new())
+        .await
+        .expect_err("format 1 is refused");
+    assert!(
+        matches!(error, nostream_cli::CliError::Migrate(_)),
+        "the refusal is a migration error"
+    );
+    let message = error.to_string();
+    assert!(message.contains("migration-manifest.json"), "{message}");
+    assert!(message.contains("format 1"), "{message}");
+    assert!(message.contains("reads and writes 3"), "{message}");
+    assert!(
+        !message.contains("source_rows"),
+        "the refusal names the format, not a missing field: {message}"
+    );
+    assert_eq!(source.calls().len(), 0, "nothing was read");
+    assert_eq!(source.counts().len(), 0, "nothing was counted");
+    assert_eq!(
+        target
+            .map_usage()
+            .await
+            .expect("the usage reads")
+            .used_bytes,
+        usage,
+        "nothing was written"
+    );
+
+    let error = migrate::verify_with(&target, &options.target, &options, &mut Vec::new())
+        .await
+        .expect_err("format 1 is refused by verify too");
+    assert!(
+        matches!(error, nostream_cli::CliError::Migrate(_)),
+        "the refusal is a migration error"
+    );
+    let message = error.to_string();
+    assert!(message.contains("format 1"), "{message}");
+    assert!(message.contains("reads and writes 3"), "{message}");
 }
 
 #[tokio::test]
-async fn a_manifest_that_does_not_name_the_nine_tables_is_refused() {
+async fn a_format_2_manifest_is_refused_after_the_peering_payments_table_joined() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let target = LmdbBackend::open(directory.path())
+        .await
+        .expect("the store opens");
+    let manifest = directory.path().join("migration-manifest.json");
+    std::fs::write(
+        &manifest,
+        br#"{"format":2,"not_migrated":["event_tags","user_subscriptions"],"tables":{}}"#,
+    )
+    .expect("the fixture manifest is written");
+    let options = options(directory.path(), 1_000);
+    let error = migrate::migrate_with(
+        &StubSource::new(source_rows()),
+        &target,
+        &options.target,
+        &options,
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("format 2 is refused");
+    let message = error.to_string();
+    assert!(message.contains("format 2"), "{message}");
+    assert!(message.contains("reads and writes 3"), "{message}");
+    assert!(message.contains("fresh --target"), "{message}");
+}
+
+// #1571: an older store missing the newer peering databases is refused by both --verify and a
+// rerun against a completed manifest, naming every missing database and the writable-open
+// prerequisite, without creating anything; a writable open with this build then makes verify
+// pass.
+#[tokio::test]
+async fn verify_refuses_an_older_store_missing_newer_databases_with_the_upgrade_prerequisite() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    write_legacy_store_without_peering_databases(directory.path());
+    write_manifest_fixture(directory.path(), true);
+    let data_file = nostream_storage::backend::store_file(directory.path());
+    let before_data = std::fs::read(&data_file).expect("the legacy data.mdb reads");
+    let before_tree = tree_snapshot(directory.path());
+
+    for verify in [true, false] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nostream-cli"));
+        command
+            .args(["migrate", "pg-to-lmdb", "--target"])
+            .arg(directory.path());
+        if verify {
+            command.arg("--verify");
+        }
+        let output = command
+            .env_clear()
+            .output()
+            .expect("the migration binary runs");
+
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "verify = {verify}, stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.lines().count(),
+            1,
+            "the refusal is one line: {stderr:?}"
+        );
+        assert!(stderr.contains("Migration failed:"), "{stderr}");
+        assert!(
+            stderr.contains("peering_payments, peering_payments_by_status_period_end"),
+            "the refusal names every missing database: {stderr}"
+        );
+        assert!(
+            stderr.contains("Upgrade prerequisite"),
+            "the refusal names the upgrade prerequisite: {stderr}"
+        );
+        assert!(
+            stderr.contains("writable build") && stderr.contains("`LmdbBackend::open`"),
+            "the prerequisite names the writable open: {stderr}"
+        );
+        assert!(
+            stderr.contains("initialization-only writable open with the relay stopped"),
+            "the prerequisite names an initialization-only open with the relay offline: {stderr}"
+        );
+        assert!(
+            stderr.contains("not `nostreamd`") && stderr.contains("relay.restarted"),
+            "the prerequisite refuses daemon startup and says why: {stderr}"
+        );
+        assert!(
+            stderr.contains("not `--verify`"),
+            "the prerequisite does not tell the operator to repeat verify: {stderr}"
+        );
+        assert!(
+            stderr.contains("fresh --target"),
+            "the refusal names the fresh-target alternative: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read(&data_file).expect("the data.mdb reads after refusal"),
+            before_data,
+            "verify = {verify} must not create named databases or mutate rows"
+        );
+        assert_eq!(
+            tree_snapshot(directory.path()),
+            before_tree,
+            "verify = {verify} must create or rewrite no files other than lmdb/lock.mdb"
+        );
+    }
+
+    // The prerequisite itself: a writable open creates the missing databases, and the same
+    // manifest then verifies clean.
+    let target = LmdbBackend::open(directory.path())
+        .await
+        .expect("the writable open creates the missing databases");
+    let options = options(directory.path(), 1_000);
+    let mut out = Vec::new();
+    let output = migrate::verify_with(&target, &options.target, &options, &mut out)
+        .await
+        .expect("verify succeeds after the writable upgrade");
+    assert_eq!(output.exit_code, 0);
+    assert!(
+        output_text(out).contains("Verified 10 tables, 0 rows"),
+        "the upgraded store verifies clean"
+    );
+}
+
+#[tokio::test]
+async fn the_format_refusal_names_the_next_move() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let target = LmdbBackend::open(directory.path())
+        .await
+        .expect("the store opens");
+    let manifest = directory.path().join("migration-manifest.json");
+    std::fs::write(&manifest, br#"{"format":1,"not_migrated":[],"tables":{}}"#)
+        .expect("the fixture manifest is written");
+    let options = options(directory.path(), 1_000);
+    let expected = format!(
+        "{}: manifest format 1 is not supported; this tool reads and writes 3; restart on a \
+         fresh --target",
+        manifest.display()
+    );
+
+    let error = migrate::migrate_with(
+        &StubSource::new(source_rows()),
+        &target,
+        &options.target,
+        &options,
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("format 1 is refused");
+    assert_eq!(error.to_string(), expected);
+
+    let error = migrate::verify_with(&target, &options.target, &options, &mut Vec::new())
+        .await
+        .expect_err("format 1 is refused by verify too");
+    assert_eq!(error.to_string(), expected);
+}
+
+#[tokio::test]
+async fn a_manifest_that_does_not_name_the_ten_tables_is_refused() {
     let directory = tempfile::tempdir().expect("a temporary directory");
     let target = LmdbBackend::open(directory.path())
         .await
@@ -1500,7 +2319,7 @@ async fn a_manifest_that_does_not_name_the_nine_tables_is_refused() {
     );
     let manifest = directory.path().join("migration-manifest.json");
 
-    std::fs::write(&manifest, br#"{"format":1,"not_migrated":[],"tables":{}}"#)
+    std::fs::write(&manifest, br#"{"format":3,"not_migrated":[],"tables":{}}"#)
         .expect("the fixture manifest is written");
     let source = StubSource::new(source_rows());
     let error = migrate::migrate_with(
@@ -1513,7 +2332,7 @@ async fn a_manifest_that_does_not_name_the_nine_tables_is_refused() {
     .await
     .expect_err("a manifest that names no tables is refused");
     let message = error.to_string();
-    assert!(message.contains("nine tables"), "got: {message}");
+    assert!(message.contains("ten tables"), "got: {message}");
     for table in MigratedTable::ALL {
         assert!(
             message.contains(table.name()),
@@ -1528,7 +2347,7 @@ async fn a_manifest_that_does_not_name_the_nine_tables_is_refused() {
         "the seeded rows are untouched"
     );
 
-    // The nine tables, and a `not_migrated` that is not this tool's.
+    // The ten tables, and a `not_migrated` that is not this tool's.
     let mut tables = serde_json::Map::new();
     for table in MigratedTable::ALL {
         tables.insert(
@@ -1536,7 +2355,7 @@ async fn a_manifest_that_does_not_name_the_nine_tables_is_refused() {
             json!({"rows": 0, "checksum": "0".repeat(64), "after": "", "complete": false}),
         );
     }
-    let fixture = json!({"format": 1, "not_migrated": ["event_tags"], "tables": tables});
+    let fixture = json!({"format": 3, "not_migrated": ["event_tags"], "tables": tables});
     std::fs::write(
         &manifest,
         serde_json::to_vec(&fixture).expect("the fixture serialises"),
@@ -1558,7 +2377,7 @@ async fn a_manifest_that_does_not_name_the_nine_tables_is_refused() {
         "the seeded rows are untouched"
     );
 
-    // Nine names, one of them swapped for a name that is not a table. A check that counted the
+    // Ten names, one of them swapped for a name that is not a table. A check that counted the
     // entries would accept this, so the refusal has to be about which names they are.
     let mut tables = serde_json::Map::new();
     for table in MigratedTable::ALL.iter().skip(1) {
@@ -1572,7 +2391,7 @@ async fn a_manifest_that_does_not_name_the_nine_tables_is_refused() {
         json!({"rows": 0, "checksum": "0".repeat(64), "after": "", "complete": false}),
     );
     let fixture =
-        json!({"format": 1, "not_migrated": MigratedTable::NOT_MIGRATED, "tables": tables});
+        json!({"format": 3, "not_migrated": MigratedTable::NOT_MIGRATED, "tables": tables});
     std::fs::write(
         &manifest,
         serde_json::to_vec(&fixture).expect("the fixture serialises"),
@@ -1815,7 +2634,7 @@ fn a_manifest_that_records_progress_over_a_missing_store_is_refused() {
         .await
     });
     assert!(
-        matches!(error, Err(nostream_cli::CliError::Migrate(_))),
+        matches!(error, Err(nostream_cli::CliError::MigrateResumable(_))),
         "the stub fails the second read_batch"
     );
     let manifest: Value = serde_json::from_slice(&manifest_bytes(partial.path()))
@@ -1848,6 +2667,10 @@ fn a_manifest_that_records_progress_over_a_missing_store_is_refused() {
     assert!(
         stderr.contains("a fresh --target"),
         "the refusal names the remedy: {stderr}"
+    );
+    assert!(
+        !stderr.contains("run the same command to resume"),
+        "a refused resume target must not tell the operator to re-run the same command: {stderr}"
     );
 
     // Half two: the manifest R6 writes, with no progress in it, over an empty directory.
@@ -1910,14 +2733,13 @@ fn a_manifest_that_records_progress_over_a_missing_store_is_refused() {
         (counts, complete)
     });
     for count in counts {
-        assert_eq!(count, 3, "nine tables at three rows");
+        assert_eq!(count, 3, "ten tables at three rows");
     }
     assert!(complete, "every table is complete");
 }
 
-/// The process boundary the two failure tests above stop at: `main` prints
-/// `Migration failed: {message}` and exits 1. No source is reachable here, so the run fails on
-/// the way to the copy, which is the same arm.
+/// The process boundary the failure tests stop at: `main` prints `Migration failed: {message}`
+/// and exits 1. No manifest exists on an empty directory, so no resume instruction is appended.
 #[test]
 fn a_failed_run_reports_migration_failed_and_exits_1() {
     let directory = tempfile::tempdir().expect("a temporary directory");
@@ -1936,6 +2758,60 @@ fn a_failed_run_reports_migration_failed_and_exits_1() {
     assert!(
         stderr.starts_with("Migration failed: "),
         "the failure is reported as one: {stderr}"
+    );
+    assert!(
+        !stderr.contains("run the same command to resume"),
+        "a run with no saved manifest does not tell the operator to resume: {stderr}"
+    );
+}
+
+#[test]
+fn a_failed_resumable_run_prints_the_manifest_resume_instruction() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the test runtime builds");
+    let partial_options = options(directory.path(), 2);
+    let error = runtime.block_on(async {
+        let target = LmdbBackend::open(directory.path())
+            .await
+            .expect("the store opens");
+        migrate::migrate_with(
+            &StubSource::failing_at(source_rows(), 1),
+            &target,
+            &partial_options.target,
+            &partial_options,
+            &mut Vec::new(),
+        )
+        .await
+    });
+    assert!(
+        matches!(error, Err(nostream_cli::CliError::MigrateResumable(_))),
+        "a mid-copy failure returns the resumable error variant"
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_nostream-cli"))
+        .args(["migrate", "pg-to-lmdb", "--target"])
+        .arg(directory.path())
+        .env("DB_URI", "postgres://127.0.0.1:1/nostream")
+        .env("DB_ACQUIRE_CONNECTION_TIMEOUT", "1000")
+        .output()
+        .expect("the binary runs");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let failure_line = stderr.lines().next().unwrap_or("");
+    assert!(
+        failure_line.starts_with("Migration failed: "),
+        "the failure line begins with Migration failed: {stderr}"
+    );
+    assert!(
+        failure_line.contains("manifest")
+            && failure_line.contains(
+                "the manifest records the last committed batch; run the same command to resume"
+            ),
+        "the failure line tells the operator a re-run resumes from the manifest: {stderr}"
     );
 }
 
@@ -1988,9 +2864,11 @@ fn the_binary_verifies_a_store_this_process_wrote() {
         Some(0),
         "a fresh process verifies what the store holds: stdout {stdout} stderr {stderr}"
     );
-    assert!(
-        stdout.starts_with("Verified 9 tables, "),
-        "the verify reports its work: {stdout}"
+    assert_eq!(
+        stdout.as_ref(),
+        "Verified 10 tables, 30 rows: the store matches the manifest, and the copy read every \
+         source row\n",
+        "the verify names the claim it proves: {stdout}"
     );
 }
 
@@ -2034,7 +2912,7 @@ async fn the_row_checksum_matches_an_independent_computation() {
 // ---------------------------------------------------------------------------------------
 
 // Asking about the store by its file tells a missing store from a present one, not a store the
-// run wrote from one that lost its tables: a `data.mdb` can be there with none of the nine
+// run wrote from one that lost its tables: a `data.mdb` can be there with none of the ten
 // tables in it, and the copy would then add the remaining rows to a table that never held the
 // ones the manifest counts, reporting success over a store missing them.
 #[tokio::test]
@@ -2054,7 +2932,7 @@ async fn a_manifest_that_counts_rows_over_a_store_without_them_is_refused() {
         tables.insert(table.name().to_owned(), entry);
     }
     let fixture =
-        json!({"format": 1, "not_migrated": MigratedTable::NOT_MIGRATED, "tables": tables});
+        json!({"format": 3, "not_migrated": MigratedTable::NOT_MIGRATED, "tables": tables});
     std::fs::write(
         directory.path().join("migration-manifest.json"),
         serde_json::to_vec(&fixture).expect("the fixture serialises"),
@@ -2159,17 +3037,25 @@ fn a_symlinked_target_is_refused() {
     let link = root.path().join("link");
     std::os::unix::fs::symlink(&real, &link).expect("the link is planted");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_nostream-cli"))
-        .args(["migrate", "pg-to-lmdb", "--target"])
-        .arg(&link)
-        .env_clear()
-        .env("DB_URI", "not-a-url")
-        .output()
-        .expect("the binary runs");
+    let link_slash = std::path::PathBuf::from(format!("{}/", link.display()));
+    let link_dot = link.join(".");
+    for variant in [&link, &link_slash, &link_dot] {
+        let output = Command::new(env!("CARGO_BIN_EXE_nostream-cli"))
+            .args(["migrate", "pg-to-lmdb", "--target"])
+            .arg(variant)
+            .env_clear()
+            .env("DB_URI", "not-a-url")
+            .output()
+            .expect("the binary runs");
 
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("is a symlink"), "{stderr}");
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("is a symlink"),
+            "{}: {stderr}",
+            variant.display()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2541,6 +3427,10 @@ fn the_help_names_the_resume_and_the_restart() {
         help.contains("relay must be stopped"),
         "and that the relay must be stopped: {help}"
     );
+    assert!(
+        help.contains("Verify the store against the manifest and recorded source counts"),
+        "the --verify option names the claim it checks: {help}"
+    );
 }
 
 // AC7: the summary names the store the copy landed in, so a path that went through a link is
@@ -2728,7 +3618,7 @@ async fn a_verify_through_the_descriptor_reads_the_pinned_store() {
 
     assert_eq!(output.exit_code, 0);
     assert!(
-        output_text(out).contains("Verified 9 tables"),
+        output_text(out).contains("Verified 10 tables"),
         "the verify read the manifest through the descriptor"
     );
 }
@@ -2742,7 +3632,14 @@ fn a_store_that_will_not_open_names_the_target_not_the_descriptor() {
     let target = directory.path().join("target");
     std::fs::create_dir(&target).expect("the target is created");
     let store = target.join("lmdb");
-    std::fs::create_dir(&store).expect("the store directory is made");
+    {
+        use std::os::unix::fs::DirBuilderExt;
+
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&store)
+            .expect("the store directory is made");
+    }
     std::fs::write(store.join("data.mdb"), b"not an lmdb file").expect("the file is written");
     // A complete manifest, so both pre-checks pass and the run reaches the store's open.
     write_manifest_fixture(&target, true);
@@ -2762,7 +3659,166 @@ fn a_store_that_will_not_open_names_the_target_not_the_descriptor() {
         "the failure names the store the operator named: {stderr}"
     );
     assert!(
+        stderr.contains("failed to open the lmdb environment at"),
+        "the failure must come from heed opening the invalid data.mdb, not an early directory refusal: {stderr}"
+    );
+    assert!(
         !stderr.contains("/proc/self/fd"),
         "and never the descriptor: {stderr}"
+    );
+}
+
+#[test]
+fn a_0755_store_child_under_a_0755_target_is_refused_before_contacting_the_source() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let target = directory.path().join("target");
+    std::fs::create_dir(&target).expect("create target");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod target 0755");
+    let store = target.join("lmdb");
+    std::fs::create_dir(&store).expect("create store child");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod store 0755");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_nostream-cli"))
+        .args(["migrate", "pg-to-lmdb", "--target"])
+        .arg(&target)
+        .env_clear()
+        .output()
+        .expect("the binary runs");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&store.display().to_string()) && stderr.contains("0755"),
+        "preflight must refuse the 0755 lmdb child before checking the source: {stderr}"
+    );
+    assert!(
+        !stderr.contains("DB_URI"),
+        "source validation must not supersede the store-directory refusal: {stderr}"
+    );
+
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod store 0700");
+    let control = Command::new(env!("CARGO_BIN_EXE_nostream-cli"))
+        .args(["migrate", "pg-to-lmdb", "--target"])
+        .arg(&target)
+        .env_clear()
+        .output()
+        .expect("the binary runs");
+    assert_eq!(control.status.code(), Some(1));
+    let control_stderr = String::from_utf8_lossy(&control.stderr);
+    assert!(
+        control_stderr.contains("DB_URI"),
+        "a 0755 parent with a 0700 lmdb child must pass preflight to source validation: {control_stderr}"
+    );
+
+    let newline_target = directory.path().join("target\nforged: ok");
+    let newline_store = newline_target.join("lmdb");
+    std::fs::create_dir_all(&newline_store).expect("create newline target");
+    std::fs::set_permissions(&newline_target, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod newline target 0755");
+    std::fs::set_permissions(&newline_store, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod newline store 0755");
+
+    let newline_output = Command::new(env!("CARGO_BIN_EXE_nostream-cli"))
+        .args(["migrate", "pg-to-lmdb", "--target"])
+        .arg(&newline_target)
+        .env_clear()
+        .output()
+        .expect("the binary runs");
+    assert_eq!(newline_output.status.code(), Some(1));
+    let newline_stderr = String::from_utf8_lossy(&newline_output.stderr);
+    assert_eq!(newline_stderr.lines().count(), 1, "{newline_stderr:?}");
+    assert!(
+        newline_stderr.contains(r"target\nforged: ok/lmdb") && newline_stderr.contains("0755"),
+        "{newline_stderr:?}"
+    );
+
+    std::fs::set_permissions(&newline_target, std::fs::Permissions::from_mode(0o777))
+        .expect("chmod newline target 0777");
+    let parent_output = Command::new(env!("CARGO_BIN_EXE_nostream-cli"))
+        .args(["migrate", "pg-to-lmdb", "--target"])
+        .arg(&newline_target)
+        .env_clear()
+        .output()
+        .expect("the binary runs");
+    assert_eq!(parent_output.status.code(), Some(1));
+    let parent_stderr = String::from_utf8_lossy(&parent_output.stderr);
+    assert_eq!(parent_stderr.lines().count(), 1, "{parent_stderr:?}");
+    assert!(
+        parent_stderr.contains(r"target\nforged: ok") && parent_stderr.contains("0777"),
+        "{parent_stderr:?}"
+    );
+
+    std::fs::set_permissions(&newline_target, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod newline target 0700");
+    std::fs::set_permissions(&newline_store, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod newline store 0700");
+
+    let no_store_verify = Command::new(env!("CARGO_BIN_EXE_nostream-cli"))
+        .args(["migrate", "pg-to-lmdb", "--verify", "--target"])
+        .arg(&newline_target)
+        .env_clear()
+        .output()
+        .expect("the binary runs");
+    assert_eq!(no_store_verify.status.code(), Some(1));
+    let no_store_stdout = String::from_utf8_lossy(&no_store_verify.stdout);
+    assert_eq!(no_store_stdout.lines().count(), 1, "{no_store_stdout:?}");
+    assert!(
+        no_store_stdout.contains("No store at ")
+            && no_store_stdout.contains(r"target\nforged: ok/lmdb")
+            && no_store_stdout.contains(r"target\nforged: ok/migration-manifest.json"),
+        "{no_store_stdout:?}"
+    );
+
+    write_manifest_fixture(&newline_target, false);
+    let mut partial = manifest(&newline_target);
+    partial["tables"]["events"]["rows"] = json!(1);
+    std::fs::write(
+        newline_target.join("migration-manifest.json"),
+        serde_json::to_vec(&partial).expect("serialise partial manifest"),
+    )
+    .expect("write partial manifest");
+
+    let no_store_resume = Command::new(env!("CARGO_BIN_EXE_nostream-cli"))
+        .args(["migrate", "pg-to-lmdb", "--target"])
+        .arg(&newline_target)
+        .env_clear()
+        .output()
+        .expect("the binary runs");
+    assert_eq!(no_store_resume.status.code(), Some(1));
+    let no_store_stderr = String::from_utf8_lossy(&no_store_resume.stderr);
+    assert_eq!(no_store_stderr.lines().count(), 1, "{no_store_stderr:?}");
+    assert!(
+        no_store_stderr.contains("No store at ")
+            && no_store_stderr.contains(r"target\nforged: ok/lmdb")
+            && no_store_stderr.contains(r"target\nforged: ok/migration-manifest.json"),
+        "{no_store_stderr:?}"
+    );
+
+    std::fs::remove_file(newline_target.join("migration-manifest.json"))
+        .expect("remove partial manifest");
+    std::fs::write(newline_store.join("data.mdb"), b"").expect("create placeholder data.mdb");
+
+    let no_manifest = Command::new(env!("CARGO_BIN_EXE_nostream-cli"))
+        .args(["migrate", "pg-to-lmdb", "--verify", "--target"])
+        .arg(&newline_target)
+        .env_clear()
+        .output()
+        .expect("the binary runs");
+    assert_eq!(no_manifest.status.code(), Some(1));
+    let no_manifest_stdout = String::from_utf8_lossy(&no_manifest.stdout);
+    assert_eq!(
+        no_manifest_stdout.lines().count(),
+        1,
+        "{no_manifest_stdout:?}"
+    );
+    assert!(
+        no_manifest_stdout.contains("No manifest at ")
+            && no_manifest_stdout.contains(r"target\nforged: ok/migration-manifest.json"),
+        "{no_manifest_stdout:?}"
     );
 }

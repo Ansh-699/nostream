@@ -10,7 +10,7 @@
 //! the per-socket handler set. Accepted events fan out to this process's connections through
 //! one broadcast channel (cross-worker fan-out stays a stub).
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -24,7 +24,7 @@ use nostream_config::settings::Settings;
 use nostream_core::adaptive_pow::AdaptivePowState;
 use nostream_core::clock::Clock;
 use nostream_core::lifecycle::ShutdownState;
-use nostream_core::messages::RelayMessage;
+use nostream_core::messages::{EncodedEventBody, RelayMessage};
 use nostream_core::{Event, messages};
 
 use crate::connection::{AcceptedTransport, Connection, ConnectionContext};
@@ -32,8 +32,9 @@ use crate::connection_cap::ConnectionCap;
 use crate::dispatch::{HttpFallback, Protocol, classify_socket};
 use crate::handlers::{self, HandlerContext, Stores};
 use crate::hidden_content::{DEFAULT_REFRESH_INTERVAL, HiddenContentCache};
-use crate::limits::RateLimits;
+use crate::limits::{MessageClass, RateLimits};
 use crate::metrics::RelayMetrics;
+use crate::nip43_membership::MembershipCache;
 use crate::relay_key::RelayKeySource;
 use crate::sink::{FrameBudget, FrameSink, Refusal};
 use crate::transport;
@@ -63,8 +64,9 @@ pub struct RelayConfig {
     /// cannot starve (`web-socket-server-adapter.ts:18,46`), while this loop performs the
     /// write itself.
     pub write_timeout: Duration,
-    /// The queued outbound payload bytes every socket of this relay shares. The capture has
-    /// no counterpart: it bounds neither one socket's queue nor their sum (ADR 0008).
+    /// The queued outbound payload bytes every socket of this relay shares, divided into one
+    /// share per source address (`FRAME_BUDGET_ADDRESS_SHARES`). The capture has no
+    /// counterpart: it bounds neither one socket's queue nor their sum (ADRs 0008 and 0038).
     pub frame_memory_budget_bytes: usize,
     /// The live sockets one source address may hold at once. The capture has no counterpart
     /// either: its connection limits are rates, not counts (`src/@types/settings.ts:163-167`;
@@ -83,14 +85,17 @@ impl Default for RelayConfig {
             hidden_refresh_interval: DEFAULT_REFRESH_INTERVAL,
             drain_timeout: Duration::from_millis(transport::DEFAULT_WS_DRAIN_TIMEOUT_MS),
             // 8 MiB: above any single outbound frame, and a few hundred times below the
-            // 405 MiB an unbounded queue reached in the measurement that motivated it.
-            frame_queue_bytes: 8 * 1024 * 1024,
+            // 405 MiB an unbounded queue reached in the measurement that motivated it. The
+            // value is `nostream-config`'s one definition — the cap ceiling derives from it
+            // there — so this default reads it rather than repeating it (ADR 0024).
+            frame_queue_bytes: nostream_config::validate::FRAME_QUEUE_BYTES as usize,
             // Shorter than the 120 s liveness interval, so a client that stops reading is
             // closed by the write path before a missed pong could close it.
             write_timeout: Duration::from_secs(30),
             // 256 MiB: 32 sockets at the `frame_queue_bytes` ceiling can be fully buffered
             // before the budget binds, which is below the 48 a single address gets through
-            // the shipped attempt limits alone (ADR 0008).
+            // the shipped attempt limits alone (ADR 0008). The 32 address shares are 8 MiB
+            // each, one full socket queue, so one address cannot exhaust the budget.
             frame_memory_budget_bytes: 256 * 1024 * 1024,
             // 64: four times the concurrent total one well-behaved client needs. The cap is per
             // address while the budget is process-wide, so what the pair really bounds is
@@ -135,6 +140,38 @@ impl RelayConfig {
     }
 }
 
+/// One publish, as the hub carries it: the handler's shared event, and its body encoded on
+/// first use.
+///
+/// The body is lazy because most accepted events match no subscription, and an eager encode
+/// would charge every one of them a serialization it does not pay today (ADR 0034, D49).
+#[derive(Debug)]
+pub struct PublishedEvent {
+    event: Arc<Event>,
+    body: OnceLock<EncodedEventBody>,
+}
+
+impl PublishedEvent {
+    /// Wraps the event a producer already holds as one shared value.
+    pub fn new(event: Arc<Event>) -> Self {
+        Self {
+            event,
+            body: OnceLock::new(),
+        }
+    }
+
+    /// The shared event a receiver matches subscriptions against.
+    pub fn event(&self) -> &Event {
+        &self.event
+    }
+
+    /// The event's body, encoded once however many connections and subscriptions read it.
+    pub fn body(&self) -> &EncodedEventBody {
+        self.body
+            .get_or_init(|| EncodedEventBody::encode(&self.event))
+    }
+}
+
 /// The relay's shared state: one value handed to every connection task.
 pub struct Relay {
     settings: Arc<Settings>,
@@ -145,7 +182,8 @@ pub struct Relay {
     limits: Arc<RateLimits>,
     random: Arc<dyn nostream_core::random::RandomSource>,
     hidden: Arc<HiddenContentCache>,
-    hub: broadcast::Sender<Arc<Event>>,
+    membership_cache: MembershipCache,
+    hub: broadcast::Sender<Arc<PublishedEvent>>,
     pow: Arc<Mutex<AdaptivePowState>>,
     frame_budget: Arc<FrameBudget>,
     connection_cap: Arc<ConnectionCap>,
@@ -195,6 +233,7 @@ impl Relay {
             clock,
             keys: Arc::new(keys),
             hidden: HiddenContentCache::new(),
+            membership_cache: MembershipCache::default(),
             hub,
             pow: Arc::new(Mutex::new(AdaptivePowState::default())),
             frame_budget,
@@ -207,7 +246,7 @@ impl Relay {
     /// The process-wide event fan-out. A service that publishes an event (an invoice
     /// notification, a DVM result) sends it here so live subscriptions receive it exactly as
     /// they receive a handler's own broadcast.
-    pub fn hub(&self) -> broadcast::Sender<Arc<Event>> {
+    pub fn hub(&self) -> broadcast::Sender<Arc<PublishedEvent>> {
         self.hub.clone()
     }
 
@@ -217,10 +256,11 @@ impl Relay {
         &self.hidden
     }
 
-    /// The process-wide bound on queued outbound payload bytes, and the accounted and refusal
-    /// counters it carries. The transport tests read it; the scrape endpoint (ADR 0021) renders
-    /// none of it — the frame-budget families are outside its seven — and the warn line on a
-    /// refusal is what an operator has today (ADR 0008).
+    /// The process-wide bound on queued outbound payload bytes, its per-address shares, and
+    /// the accounted and refusal counters it carries. The transport tests read it; the
+    /// scrape endpoint (ADR 0021) renders none of it — the frame-budget families are outside
+    /// its seven — and the warn line on a refusal is what an operator has today (ADRs 0008
+    /// and 0038).
     pub fn frame_budget(&self) -> &Arc<FrameBudget> {
         &self.frame_budget
     }
@@ -237,21 +277,22 @@ impl Relay {
 
     /// The context one socket's handlers run in.
     fn handler_context(&self, connection: Arc<Connection>, sink: FrameSink) -> HandlerContext {
-        HandlerContext {
-            settings: Arc::clone(&self.settings),
-            clock: Arc::clone(&self.clock),
-            random: Arc::clone(&self.random),
+        HandlerContext::new(
+            Arc::clone(&self.settings),
+            Arc::clone(&self.clock),
+            Arc::clone(&self.random),
             sink,
             connection,
-            stores: Arc::clone(&self.stores),
-            wot: Arc::clone(&self.wot),
-            limits: Arc::clone(&self.limits),
-            hidden: Arc::clone(&self.hidden),
-            keys: Arc::clone(&self.keys),
-            broadcast: self.hub.clone(),
-            pow: Arc::clone(&self.pow),
-            metrics: Arc::clone(&self.metrics),
-        }
+            Arc::clone(&self.stores),
+            Arc::clone(&self.wot),
+            Arc::clone(&self.limits),
+            Arc::clone(&self.hidden),
+            Arc::clone(&self.keys),
+            Arc::clone(&self.membership_cache),
+            self.hub.clone(),
+            Arc::clone(&self.pow),
+            Arc::clone(&self.metrics),
+        )
     }
 
     /// Accepts sockets until `shutdown` fires, then drains.
@@ -395,7 +436,7 @@ impl Relay {
             return;
         };
 
-        self.run_connection(transport, peer, shutdown).await;
+        self.run_connection(transport, peer, ip, shutdown).await;
     }
 
     /// `isRateLimited` at the connection level (`rate-limiter-middleware.ts`): a tripped
@@ -421,11 +462,12 @@ impl Relay {
         self: Arc<Self>,
         mut transport: AcceptedTransport,
         peer: std::net::SocketAddr,
+        ip: String,
         shutdown: ShutdownState,
     ) {
         let (sink, mut frames) = FrameSink::channel(
             self.config.frame_queue_bytes,
-            Some(Arc::clone(&self.frame_budget)),
+            Some(self.frame_budget.member(&ip)),
         );
 
         let connection_context = ConnectionContext {
@@ -672,10 +714,10 @@ impl Relay {
         context: &Arc<HandlerContext>,
         handlers: &mut JoinSet<()>,
     ) {
-        match self
-            .limits
-            .message_backoff(&context.connection.remote_address)
-        {
+        match self.limits.message_backoff(
+            &context.connection.remote_address,
+            MessageClass::from_frame(text),
+        ) {
             Ok(Some(backoff)) => {
                 let frame = rate_limited_frame(text, backoff, &context.connection);
 
@@ -701,8 +743,10 @@ impl Relay {
     }
 
     /// Live dispatch (`onSendEvent`): the read guard, the NIP-56 mirror, then every matching
-    /// subscription on this socket.
-    fn dispatch_live(&self, context: &HandlerContext, event: &Arc<Event>) {
+    /// subscription on this socket — one frame each, from one encoded body (ADR 0034, D49).
+    fn dispatch_live(&self, context: &HandlerContext, published: &Arc<PublishedEvent>) {
+        let event = published.event();
+
         if !context.read_authorization_guard().allows(event) {
             return;
         }
@@ -717,13 +761,19 @@ impl Relay {
             return;
         }
 
-        for subscription_id in context.connection.matching_subscription_ids(event) {
-            context
-                .sink
-                .send(&RelayMessage::Event(messages::OutgoingEventMessage {
-                    subscription_id,
-                    event: Arc::clone(event),
-                }));
+        let subscription_ids = context.connection.matching_subscription_ids(event);
+
+        // A publish nobody matches costs no encode: the body is built only once at least one
+        // subscription matches; whether a frame then reaches the queue is the admission's
+        // decision (ADR 0008).
+        if subscription_ids.is_empty() {
+            return;
+        }
+
+        let body = published.body();
+
+        for subscription_id in subscription_ids {
+            context.sink.send_event(body, &subscription_id);
         }
     }
 

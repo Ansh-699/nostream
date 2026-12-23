@@ -1,4 +1,4 @@
-//! The schema contract: the 37 sqlx migrations apply cleanly from empty, are idempotent, and
+//! The schema contract: the 41 sqlx migrations apply cleanly from empty, are idempotent, and
 //! produce the same `public` catalogue as the capture's knex migrations.
 //!
 //! Run with `--ignored` and `PARITY_ADMIN_URL` set (for example
@@ -18,11 +18,14 @@ use serde_json::{Value, json};
 use sqlx::postgres::PgPool;
 use sqlx::{Executor, Row};
 
+use nostream_core::{Event, EventId, Kind, Pubkey, Signature};
 use nostream_storage::postgres::{PostgresBackend, migrate_pool};
+use nostream_storage::repositories::{EventRecord, EventRepository};
 
 const RUST_DATABASE: &str = "nostream_parity_rust";
 const CUCUMBER_DATABASE: &str = "nostream_parity_cucumber";
-const EXPECTED_MIGRATIONS: i64 = 37;
+const UPGRADE_DATABASE: &str = "nostream_parity_upgrade";
+const EXPECTED_MIGRATIONS: i64 = 41;
 
 fn admin_url() -> String {
     std::env::var("PARITY_ADMIN_URL").expect(
@@ -396,6 +399,231 @@ async fn the_migrations_apply_from_empty_are_idempotent_and_match_the_capture_sc
         applied_migrations(&cucumber).await.len() as i64,
         EXPECTED_MIGRATIONS
     );
+}
+
+/// The trigger as `20240108130100_add_event_tags_table.sql` defined it, kept verbatim so the
+/// repair has legacy rows to rewrite.
+const ESCAPED_TRIGGER: &str = r#"CREATE OR REPLACE FUNCTION process_event_tags() RETURNS TRIGGER AS $$
+    DECLARE
+      tag_element jsonb;
+      tag_name text;
+      tag_value text;
+    BEGIN
+      DELETE FROM event_tags WHERE event_id = OLD.event_id;
+
+      IF TG_OP = 'INSERT' OR TG_OP = 'UPDATE' THEN
+        FOR tag_element IN SELECT jsonb_array_elements(NEW.event_tags)
+        LOOP
+          tag_name := trim((tag_element->0)::text, '"');
+          tag_value := trim((tag_element->1)::text, '"');
+          IF length(tag_name) = 1 AND tag_value IS NOT NULL AND tag_value <> '' THEN
+            INSERT INTO event_tags (event_id, tag_name, tag_value) VALUES (NEW.event_id, tag_name, tag_value);
+          END IF;
+        END LOOP;
+      END IF;
+
+      RETURN NEW;
+    END;
+    $$ LANGUAGE plpgsql;"#;
+
+fn signed_event_with_tags(secret: u8, created_at: i64, tags: &[&[&str]]) -> EventRecord {
+    let mut event = Event {
+        id: EventId::from_byte_array([0; 32]),
+        pubkey: Pubkey::from_byte_array([0; 32]),
+        created_at,
+        kind: Kind::TEXT_NOTE,
+        tags: tags
+            .iter()
+            .map(|tag| tag.iter().map(|part| (*part).to_owned()).collect())
+            .collect(),
+        content: format!("event-tags-{secret}-{created_at}"),
+        sig: Signature::from_byte_array([0; 64]),
+    };
+    nostream_core::crypto::sign_event(&[secret; 32], &mut event).expect("the event signs");
+    EventRecord::from_event(&event)
+}
+
+async fn tag_values(pool: &PgPool, record: &EventRecord, name: &str) -> Vec<String> {
+    let mut values: Vec<String> = sqlx::query_scalar(
+        "SELECT tag_value FROM event_tags WHERE event_id = $1 AND tag_name = $2",
+    )
+    .bind(record.event.id.as_bytes().as_slice())
+    .bind(name)
+    .fetch_all(pool)
+    .await
+    .expect("event_tags rows read");
+    values.sort();
+    values
+}
+
+async fn event_tags_snapshot(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT encode(event_id, 'hex') || ' ' || tag_name || '=' || tag_value \
+         FROM event_tags ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("event_tags snapshot")
+}
+
+#[tokio::test]
+#[ignore = "needs PARITY_ADMIN_URL; scripts/storage-parity.sh sets it"]
+async fn a_peering_invoice_confirmation_does_not_credit_a_user_balance() {
+    let admin = PgPool::connect(&admin_url())
+        .await
+        .expect("the administrative database is reachable");
+    recreate_database(&admin, RUST_DATABASE).await;
+    let backend = PostgresBackend::connect(&with_database(&admin_url(), RUST_DATABASE))
+        .await
+        .expect("the scratch database is reachable");
+    migrate_pool(backend.master())
+        .await
+        .expect("the schema migrates");
+    let pool = backend.master();
+
+    let payee = vec![12u8; 32];
+    sqlx::query("INSERT INTO users (pubkey, is_admitted) VALUES ($1, true)")
+        .bind(&payee)
+        .execute(pool)
+        .await
+        .expect("the user inserts");
+    sqlx::query(
+        "INSERT INTO invoices (id, pubkey, bolt11, amount_requested, unit, status, purpose, \
+         term_amount_msats, term_period_seconds) \
+         VALUES ('invoice-peering', $1, 'lnbc1', 1000, 'msats', 'pending', 'peering', \
+         21000, 2592000)",
+    )
+    .bind(&payee)
+    .execute(pool)
+    .await
+    .expect("the peering invoice inserts");
+
+    // `confirm_invoice` asserts a serializable transaction (the capture's ASSERT_SERIALIZED).
+    let mut transaction = pool.begin().await.expect("a transaction");
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        .execute(&mut *transaction)
+        .await
+        .expect("the transaction is serializable");
+    sqlx::query("SELECT confirm_invoice('invoice-peering', 1000, now()::timestamp)")
+        .execute(&mut *transaction)
+        .await
+        .expect("the invoice confirms");
+    transaction.commit().await.expect("the transaction commits");
+
+    let balance: i64 = sqlx::query_scalar("SELECT balance FROM users WHERE pubkey = $1")
+        .bind(&payee)
+        .fetch_one(pool)
+        .await
+        .expect("the balance reads");
+    assert_eq!(
+        balance, 0,
+        "a peering invoice must not credit a user balance"
+    );
+
+    let row = sqlx::query(
+        "SELECT purpose, term_amount_msats, term_period_seconds, confirmed_at, amount_paid \
+         FROM invoices WHERE id = 'invoice-peering'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("the invoice reads");
+    assert_eq!(row.get::<String, _>("purpose"), "peering");
+    assert_eq!(row.get::<Option<i64>, _>("term_amount_msats"), Some(21_000));
+    assert_eq!(
+        row.get::<Option<i32>, _>("term_period_seconds"),
+        Some(2_592_000)
+    );
+    assert!(
+        row.get::<Option<chrono::NaiveDateTime>, _>("confirmed_at")
+            .is_some()
+    );
+    assert_eq!(row.get::<Option<i64>, _>("amount_paid"), Some(1_000));
+}
+
+#[tokio::test]
+#[ignore = "needs PARITY_ADMIN_URL; scripts/storage-parity.sh sets it"]
+async fn the_event_tags_repair_rewrites_rows_the_escaped_trigger_wrote() {
+    let admin = PgPool::connect(&admin_url())
+        .await
+        .expect("the administrative database is reachable");
+    recreate_database(&admin, UPGRADE_DATABASE).await;
+    let backend = PostgresBackend::connect(&with_database(&admin_url(), UPGRADE_DATABASE))
+        .await
+        .expect("the scratch database is reachable");
+    migrate_pool(backend.master())
+        .await
+        .expect("the schema migrates");
+
+    // Write the events through the trigger as it was, so their rows hold the escaped spelling.
+    sqlx::raw_sql(ESCAPED_TRIGGER)
+        .execute(backend.master())
+        .await
+        .expect("the escaped trigger installs");
+
+    let backslash = signed_event_with_tags(91, 1_700_000_011, &[&["g", r"a\bc"]]);
+    // A tag name twice on one event, both values escaped: the rebuild cannot pair rows by name.
+    let repeated = signed_event_with_tags(92, 1_700_000_012, &[&["p", r"a\b"], &["p", r"a\\b"]]);
+    EventRepository::create_many(&backend, &[backslash.clone(), repeated.clone()])
+        .await
+        .expect("the events insert");
+    assert_eq!(
+        tag_values(backend.master(), &backslash, "g").await,
+        vec![r"a\\bc".to_owned()]
+    );
+    // `tag_values` sorts bytewise, and `\` (0x5c) orders before `b` (0x62), so the value with
+    // more backslashes comes first.
+    assert_eq!(
+        tag_values(backend.master(), &repeated, "p").await,
+        vec![r"a\\\\b".to_owned(), r"a\\b".to_owned()]
+    );
+
+    // A tag element whose value is JSON null: the escaped trigger stored the four characters.
+    let null_value = signed_event_with_tags(93, 1_700_000_013, &[&["g", r"a\bc"]]);
+    EventRepository::create_many(&backend, std::slice::from_ref(&null_value))
+        .await
+        .expect("the event inserts");
+    sqlx::query("UPDATE events SET event_tags = $1::jsonb WHERE event_id = $2")
+        .bind(r#"[["g", "a\\bc"], ["g", null]]"#)
+        .bind(null_value.event.id.as_bytes().as_slice())
+        .execute(backend.master())
+        .await
+        .expect("a tag value of JSON null is written");
+    assert_eq!(
+        tag_values(backend.master(), &null_value, "g").await,
+        vec![r"a\\bc".to_owned(), "null".to_owned()]
+    );
+
+    let migration = include_str!("../migrations/20261207120000_store_event_tags_decoded.sql");
+    sqlx::raw_sql(migration)
+        .execute(backend.master())
+        .await
+        .expect("the repair applies");
+
+    assert_eq!(
+        tag_values(backend.master(), &backslash, "g").await,
+        vec![r"a\bc".to_owned()],
+        "the escaped value is decoded"
+    );
+    assert_eq!(
+        tag_values(backend.master(), &repeated, "p").await,
+        vec![r"a\\b".to_owned(), r"a\b".to_owned()],
+        "both rows of a repeated tag name are decoded"
+    );
+    assert_eq!(
+        tag_values(backend.master(), &null_value, "g").await,
+        vec![r"a\bc".to_owned()],
+        "a JSON null value loses its row"
+    );
+
+    // A second application is a no-op: the repair is rebuilt from the source, not re-escaped.
+    let repaired = event_tags_snapshot(backend.master()).await;
+    sqlx::raw_sql(migration)
+        .execute(backend.master())
+        .await
+        .expect("the repair applies again");
+    assert_eq!(event_tags_snapshot(backend.master()).await, repaired);
+
+    backend.master().close().await;
 }
 
 #[test]

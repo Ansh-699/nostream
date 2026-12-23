@@ -18,7 +18,9 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 
-use common::{Repos, fixture, settings_from_fixture};
+use common::{
+    Repos, event_with_content, event_with_tags, fixture, ids_of, search, settings_from_fixture,
+};
 use heed::Database;
 use heed::types::Bytes;
 use nostream_config::Settings;
@@ -28,11 +30,11 @@ use nostream_storage::StorageError;
 use nostream_storage::lmdb::{SEARCH_INDEX_DB, SEARCH_INDEX_MARKER, SEARCH_INDEX_VERSION};
 use nostream_storage::repositories::{
     CreateInviteCodeOptions, DeliveryLogFilters, DvmJobStatus, EventRecord, EventRepository,
-    EventRetentionOptions, FieldUpdate, InviteCodeRepository, Invoice, InvoiceRepository,
-    InvoiceStatus, InvoiceUnit, NewDeliveryLogEntry, NewReport, Nip05Verification,
-    NotificationDeliveryLogRepository, NotificationDeliveryStatus, NotificationOutboxRepository,
-    NotificationTargetType, ReconciliationItem, ReportType, SearchRule, UserRepository,
-    collect_records,
+    EventRetentionOptions, FieldUpdate, InviteCodeRepository, Invoice, InvoicePurpose,
+    InvoiceRepository, InvoiceStatus, InvoiceUnit, NewDeliveryLogEntry, NewReport,
+    Nip05Verification, NotificationDeliveryLogRepository, NotificationDeliveryStatus,
+    NotificationOutboxRepository, NotificationTargetType, ReconciliationItem, ReportType,
+    SearchRule, UserRepository, collect_records,
 };
 
 mod common;
@@ -101,45 +103,6 @@ fn event(secret: u8, kind: u64, created_at: i64) -> EventRecord {
     };
     nostream_core::crypto::sign_event(&[secret; 32], &mut event).expect("the event signs");
     EventRecord::from_event(&event)
-}
-
-/// A signed event of the given kind and creation time, carrying `content`.
-fn event_with_content(secret: u8, kind: u64, created_at: i64, content: &str) -> EventRecord {
-    event_with_tags(secret, kind, created_at, content, Vec::new())
-}
-
-/// [`event_with_content`], carrying `tags`.
-fn event_with_tags(
-    secret: u8,
-    kind: u64,
-    created_at: i64,
-    content: &str,
-    tags: Vec<Vec<String>>,
-) -> EventRecord {
-    let mut event = Event {
-        id: EventId::from_byte_array([0; 32]),
-        pubkey: Pubkey::from_byte_array([0; 32]),
-        created_at,
-        kind: Kind(kind),
-        tags,
-        content: content.to_owned(),
-        sig: Signature::from_byte_array([0; 64]),
-    };
-    nostream_core::crypto::sign_event(&[secret; 32], &mut event).expect("the event signs");
-    EventRecord::from_event(&event)
-}
-
-/// The filter a search test sends.
-fn search(query: &str) -> Filter {
-    Filter {
-        search: Some(query.to_owned()),
-        ..Filter::default()
-    }
-}
-
-/// The ids of the records a read returned, in the order it returned them.
-fn ids_of(records: &[EventRecord]) -> Vec<EventId> {
-    records.iter().map(|record| record.event.id).collect()
 }
 
 /// One store on a temporary directory, with `settings` as its gates.
@@ -468,6 +431,9 @@ async fn confirm_invoice_scales_by_unit_and_rejects_an_overflow() {
         amount_paid: None,
         unit: InvoiceUnit::Sats,
         status: InvoiceStatus::Pending,
+        purpose: InvoicePurpose::Admission,
+        term_amount_msats: None,
+        term_period_seconds: None,
         description: "test".to_owned(),
         confirmed_at: None,
         expires_at: None,
@@ -510,6 +476,49 @@ async fn confirm_invoice_scales_by_unit_and_rejects_an_overflow() {
     assert_eq!(
         backend.get_balance_by_pubkey(&btc_payee).await.unwrap(),
         100_000_000_000
+    );
+
+    // A peering invoice is paid by another relay: confirm it, but do not credit the payee.
+    let peering_payee = Pubkey::from_byte_array([11; 32]);
+    backend.admit_user(&peering_payee, now).await.unwrap();
+    let peering_invoice = Invoice {
+        id: "invoice-peering".to_owned(),
+        pubkey: peering_payee,
+        bolt11: "lnbc1".to_owned(),
+        amount_requested: 1_000,
+        amount_paid: None,
+        unit: InvoiceUnit::Msats,
+        status: InvoiceStatus::Pending,
+        purpose: InvoicePurpose::Peering,
+        term_amount_msats: Some(21_000),
+        term_period_seconds: Some(2_592_000),
+        description: "peering".to_owned(),
+        confirmed_at: None,
+        expires_at: None,
+        updated_at: now,
+        created_at: now,
+        verify_url: None,
+    };
+    InvoiceRepository::upsert(&backend, &peering_invoice)
+        .await
+        .unwrap();
+    backend
+        .confirm_invoice("invoice-peering", 1_000, now)
+        .await
+        .unwrap();
+    let stored = backend
+        .find_by_id("invoice-peering")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.purpose, InvoicePurpose::Peering);
+    assert_eq!(stored.term_amount_msats, Some(21_000));
+    assert_eq!(stored.term_period_seconds, Some(2_592_000));
+    assert_eq!(stored.amount_paid, Some(1_000));
+    assert_eq!(
+        backend.get_balance_by_pubkey(&peering_payee).await.unwrap(),
+        0,
+        "a peering invoice must not credit a user balance"
     );
 
     // An `int8` overflow is an error, not a wrap, and nothing is written (V19).
@@ -568,6 +577,9 @@ async fn a_nanosecond_instant_reads_back_at_microsecond_precision() {
         amount_paid: None,
         unit: InvoiceUnit::Sats,
         status: InvoiceStatus::Pending,
+        purpose: InvoicePurpose::Admission,
+        term_amount_msats: None,
+        term_period_seconds: None,
         description: "test".to_owned(),
         confirmed_at: None,
         expires_at: Some(instant),
@@ -2614,5 +2626,74 @@ async fn set_actionable_answers_zero_for_an_unknown_event() {
             .await
             .unwrap(),
         0
+    );
+}
+
+#[tokio::test]
+async fn a_geohash_prefix_with_an_underscore_selects_only_the_literal_prefix() {
+    let (_directory, backend) = open_store().await;
+    let mut corpus = common::assert_geohash_prefix_matches_literally(&backend).await;
+
+    let one_backslash_a = common::signed_geohash_event(88, 1_700_000_008, r"a\bc");
+    let one_backslash_b = common::signed_geohash_event(89, 1_700_000_009, r"a\bd");
+    let two_backslashes = common::signed_geohash_event(90, 1_700_000_010, r"a\\bc");
+    EventRepository::create_many(
+        &backend,
+        &[
+            one_backslash_a.clone(),
+            one_backslash_b.clone(),
+            two_backslashes.clone(),
+        ],
+    )
+    .await
+    .expect("backslash events insert");
+    corpus.push(one_backslash_a.clone());
+    corpus.push(one_backslash_b.clone());
+    corpus.push(two_backslashes.clone());
+
+    common::assert_geohash_criteria_match(
+        &backend,
+        &corpus,
+        &[r"a\b*"],
+        &[&one_backslash_a, &one_backslash_b],
+    )
+    .await;
+    common::assert_geohash_criteria_match(&backend, &corpus, &[r"a\\b*"], &[&two_backslashes])
+        .await;
+    common::assert_geohash_criteria_match(
+        &backend,
+        &corpus,
+        &[r"a\*"],
+        &[&one_backslash_a, &one_backslash_b, &two_backslashes],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn peering_payments_match_the_postgres_ledger_contract() {
+    let (_directory, backend) = open_store().await;
+    common::assert_peering_payment_ledger(&backend).await;
+}
+
+#[tokio::test]
+async fn peering_payments_lock_by_peer_is_not_implemented_without_transactions() {
+    use nostream_core::Pubkey;
+    use nostream_storage::repositories::PeeringPaymentRepository;
+
+    let (_directory, backend) = open_store().await;
+    let peer = Pubkey::from_byte_array([61; 32]);
+    backend.ensure_row(&peer).await.expect("ensure_row");
+    let error = backend
+        .lock_by_peer(&peer)
+        .await
+        .expect_err("LMDB cannot hold a row lock across calls");
+    assert!(
+        matches!(
+            error,
+            nostream_storage::StorageError::NotImplemented {
+                module: "lmdb::peering_payments::lock_by_peer"
+            }
+        ),
+        "unexpected error: {error:?}"
     );
 }

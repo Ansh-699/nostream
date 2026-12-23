@@ -9,6 +9,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use nostream_core::{Event, Kind};
 
@@ -23,7 +24,7 @@ pub struct VanishStrategy;
 impl EventStrategy for VanishStrategy {
     fn execute<'a>(
         &'a self,
-        event: &'a Event,
+        event: &'a Arc<Event>,
         context: &'a HandlerContext,
     ) -> Pin<Box<dyn Future<Output = Result<(), RelayError>> + Send + 'a>> {
         Box::pin(async move {
@@ -41,6 +42,8 @@ impl EventStrategy for VanishStrategy {
                 .users
                 .set_vanished(&event.pubkey, true)
                 .await?;
+
+            crate::nip43_membership::publish_membership_list(context).await;
 
             context.send_ok(
                 event.id,
