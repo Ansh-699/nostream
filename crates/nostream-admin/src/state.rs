@@ -25,7 +25,7 @@ use nostream_storage::repositories::EventPurgeCounts;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::AdminError;
+use crate::error::{AdminError, EscapedAdminError};
 
 /// The heartbeat TTL every monitored row is judged against (`ADMIN_OPS_HEARTBEAT_TTL_SECONDS`,
 /// `src/utils/admin-ops-store.ts:9`).
@@ -501,23 +501,24 @@ impl AdminState {
         let defaults = self.defaults_document()?;
         let user = self.user_document()?;
         let merged = merge(&defaults, &user);
-        log_issues(&validate_merged(&merged, &defaults));
-        match fit(&merged, &defaults) {
+        let fitted = fit(&merged, &defaults);
+        // The walk's findings only: a document that does not fit logs its typed finding once
+        // per rendering through `log_fit_issue` below, not again as a walk finding. The crate
+        // may not call `validate_document` itself (D51), so the composition's copy of the
+        // typed finding is dropped here.
+        let mut issues = validate_merged(&merged, &defaults);
+        if let Err(typed) = &fitted {
+            issues.retain(|issue| issue != typed);
+        }
+        log_issues(&issues);
+        match fitted {
             Ok(settings) => Ok(settings),
             Err(issue) => {
                 log_fit_issue(&self.runtime, &issue);
-                // The defaults' finding is escaped at its construction, not at a writer:
-                // `AdminError`'s `Display` stays verbatim and its four log writers still render it
-                // raw (`path_prefix` below, `request_context.rs:42`/`:62` and
-                // `with_admin_controller_request_handler.rs:36`), so this payload carries the
-                // escape until the follow-up that escapes at those writers replaces it
-                // (ADR 0022 D4).
-                fit(&defaults, &defaults).map_err(|issue| {
-                    AdminError::Internal(format!(
-                        "settings do not fit: {}",
-                        EscapedStr(&issue.to_string())
-                    ))
-                })
+                // The defaults' finding is rendered verbatim here; the log writers escape
+                // `AdminError` once through `EscapedAdminError` (ADR 0022 D4).
+                fit(&defaults, &defaults)
+                    .map_err(|issue| AdminError::Internal(format!("settings do not fit: {issue}")))
             }
         }
     }
@@ -536,7 +537,10 @@ impl AdminState {
                 crate::utils::http::path_prefix_from_relay_url(&settings.info.relay_url)
             }
             Err(error) => {
-                tracing::warn!(error = %error, "the admin surface fell back to an empty path prefix");
+                tracing::warn!(
+                    error = %EscapedAdminError(&error),
+                    "the admin surface fell back to an empty path prefix"
+                );
                 String::new()
             }
         }
@@ -964,7 +968,7 @@ fn count_audit(path: &Path, known: Option<AuditFile>, len: u64) -> Option<(Audit
         }
         Err(error) => {
             tracing::warn!(
-                %error,
+                error = %EscapedAdminError(&error),
                 "the admin audit log was not counted; the next append counts it"
             );
             None
@@ -982,7 +986,7 @@ fn settle_audit(path: &Path, appended: AuditFile) -> AuditFile {
         Ok(compacted) => compacted,
         Err(error) => {
             tracing::warn!(
-                %error,
+                error = %EscapedAdminError(&error),
                 "the admin audit log was not compacted; the next append retries"
             );
             appended
@@ -1134,7 +1138,7 @@ pub fn log_validation(merged: &serde_yaml::Value, defaults: &serde_yaml::Value) 
 }
 
 fn validate_merged(merged: &serde_yaml::Value, defaults: &serde_yaml::Value) -> Vec<Issue> {
-    nostream_config::validate_document(merged, defaults)
+    nostream_config::validate_document_and_fit(merged, defaults)
 }
 
 fn log_issues(issues: &[Issue]) {
@@ -1201,6 +1205,10 @@ mod tests {
     fn is_child_under_umask(case: &str, umask: &str) -> bool {
         const CHILD: &str = "NOSTREAM_ADMIN_STATE_UMASK_CHILD";
         if std::env::var_os(CHILD).is_some() {
+            assert!(
+                std::env::var_os("LLVM_PROFILE_FILE").is_none(),
+                "the umask child inherited LLVM_PROFILE_FILE; its .profraw would be unreadable to tarpaulin"
+            );
             return true;
         }
         let output = std::process::Command::new("/bin/sh")
@@ -1210,6 +1218,9 @@ mod tests {
             .arg(case)
             .arg(umask)
             .env(CHILD, "1")
+            // tarpaulin hands every test binary LLVM_PROFILE_FILE; under this umask LLVM
+            // writes the .profraw without the owner read bit, which its merger cannot open.
+            .env_remove("LLVM_PROFILE_FILE")
             .output()
             .expect("the child test run");
         let stdout = String::from_utf8_lossy(&output.stdout);

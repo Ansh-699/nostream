@@ -9,8 +9,10 @@
 //! A revoke written by a process that holds no key — the `--mcp-stdio` sidecar — cannot publish
 //! it, so the daemon also reconciles the list once per interval
 //! (`crates/nostream-services/src/workers/membership_list.rs`); the worker is the only timer.
+//! Direct publishes share the derived set across sockets on one relay. Like the reconcile
+//! worker, they still check the stored list on a cache hit so a missing or deleted row heals.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::broadcast;
 
@@ -51,9 +53,20 @@ enum RelaySelf {
     Unparsable(String),
 }
 
+/// Revisions are local to a user store. Never reuse a set from a different store.
+pub(crate) struct CachedMembers {
+    users: Weak<dyn UserRepository>,
+    revision: u64,
+    members: Arc<[Pubkey]>,
+}
+
+pub(crate) type MembershipCache = Arc<Mutex<Option<CachedMembers>>>;
+
 /// The publisher as a value, so a process that holds no [`HandlerContext`] — the payments
 /// service, the daemon's reconcile worker — can carry it. It holds the same six collaborators
-/// the context supplies and applies the same rules.
+/// the context supplies and applies the same rules. A publisher that is kept across ticks
+/// remembers the admitted set with the users revision it came from; a fresh publisher scans
+/// once.
 pub struct MembershipListPublisher {
     settings: Arc<Settings>,
     clock: Arc<dyn Clock>,
@@ -61,6 +74,7 @@ pub struct MembershipListPublisher {
     users: Arc<dyn UserRepository>,
     keys: Arc<RelayKeySource>,
     broadcast: broadcast::Sender<Arc<PublishedEvent>>,
+    cached_members: MembershipCache,
 }
 
 impl MembershipListPublisher {
@@ -80,7 +94,52 @@ impl MembershipListPublisher {
             users,
             keys,
             broadcast,
+            cached_members: MembershipCache::default(),
         }
+    }
+
+    /// The derived admitted set, reused while the users revision holds and re-scanned when it
+    /// moves. A revision read that fails warns and scans, because the read only decides
+    /// whether the scan can be skipped and must never block a membership change.
+    async fn admitted_members(&self) -> Result<Arc<[Pubkey]>, String> {
+        let revision = match self.users.users_revision().await {
+            Ok(revision) => Some(revision),
+            Err(error) => {
+                warn!("unable to read the users revision: {error}");
+                None
+            }
+        };
+
+        if let Some(revision) = revision {
+            let cached = self
+                .cached_members
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = cached.as_ref()
+                && entry.revision == revision
+                && entry.users.ptr_eq(&Arc::downgrade(&self.users))
+            {
+                return Ok(Arc::clone(&entry.members));
+            }
+        }
+
+        let members: Arc<[Pubkey]> = self
+            .users
+            .find_admitted_pubkeys(QUERY_LIMIT)
+            .await
+            .map_err(|error| error.to_string())?
+            .into();
+        if let Some(revision) = revision {
+            *self
+                .cached_members
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(CachedMembers {
+                users: Arc::downgrade(&self.users),
+                revision,
+                members: Arc::clone(&members),
+            });
+        }
+        Ok(members)
     }
 
     /// Publishes the membership list when the settings ask for it, and does nothing otherwise.
@@ -124,7 +183,7 @@ impl MembershipListPublisher {
         // read-modify-write so the later of two publishes sees the earlier one's row.
         let _guard = PUBLISH_LOCK.lock().await;
 
-        let members = match self.users.find_admitted_pubkeys(QUERY_LIMIT).await {
+        let members = match self.admitted_members().await {
             Ok(members) => members,
             Err(error) => {
                 warn!("unable to publish the membership list: {error}");
@@ -203,14 +262,15 @@ impl MembershipListPublisher {
 
 /// Publishes the membership list when the settings ask for it, and does nothing otherwise.
 pub async fn publish_membership_list(context: &HandlerContext) {
-    MembershipListPublisher::new(
-        Arc::clone(&context.settings),
-        Arc::clone(&context.clock),
-        Arc::clone(&context.stores.events),
-        Arc::clone(&context.stores.users),
-        Arc::clone(&context.keys),
-        context.broadcast.clone(),
-    )
+    MembershipListPublisher {
+        settings: Arc::clone(&context.settings),
+        clock: Arc::clone(&context.clock),
+        events: Arc::clone(&context.stores.events),
+        users: Arc::clone(&context.stores.users),
+        keys: Arc::clone(&context.keys),
+        broadcast: context.broadcast_sender(),
+        cached_members: Arc::clone(&context.membership_cache),
+    }
     .publish()
     .await;
 }

@@ -51,9 +51,10 @@ async fn the_repository_traits_are_dyn_compatible() {
         EventRepository, EventRetentionOptions, InviteCode, InviteCodeRepository, Invoice,
         InvoiceRepository, InvoiceStatus, NewDeliveryLogEntry, NewReport, Nip05Verification,
         Nip05VerificationRepository, NotificationDeliveryLogRepository,
-        NotificationOutboxRepository, OutboxMessage, OutboxPayload, QueryStream,
-        ReconciliationItem, Report, ReportRepository, ScanCursor, StorageFuture, StreamedEvent,
-        User, UserPatch, UserRepository,
+        NotificationOutboxRepository, OutboxMessage, OutboxPayload, PeeringPayment,
+        PeeringPaymentCursor, PeeringPaymentRepository, QueryStream, ReconciliationItem, Report,
+        ReportRepository, ScanCursor, StorageFuture, StreamedEvent, User, UserPatch,
+        UserRepository,
     };
 
     struct Noop;
@@ -210,6 +211,52 @@ async fn the_repository_traits_are_dyn_compatible() {
         }
     }
 
+    impl PeeringPaymentRepository for Noop {
+        fn find_by_peer<'a>(
+            &'a self,
+            _pubkey: &'a Pubkey,
+        ) -> StorageFuture<'a, Option<PeeringPayment>> {
+            unsupported("noop::peering_payments::find_by_peer")
+        }
+
+        fn ensure_row<'a>(&'a self, _pubkey: &'a Pubkey) -> StorageFuture<'a, ()> {
+            unsupported("noop::peering_payments::ensure_row")
+        }
+
+        fn lock_by_peer<'a>(
+            &'a self,
+            _pubkey: &'a Pubkey,
+        ) -> StorageFuture<'a, Option<PeeringPayment>> {
+            unsupported("noop::peering_payments::lock_by_peer")
+        }
+
+        fn save<'a>(&'a self, _payment: &'a PeeringPayment) -> StorageFuture<'a, PeeringPayment> {
+            unsupported("noop::peering_payments::save")
+        }
+
+        fn list<'a>(&'a self) -> StorageFuture<'a, Vec<PeeringPayment>> {
+            unsupported("noop::peering_payments::list")
+        }
+
+        fn find_due_for_renewal<'a>(
+            &'a self,
+            _before: chrono::DateTime<chrono::Utc>,
+            _limit: u64,
+            _after: Option<PeeringPaymentCursor>,
+        ) -> StorageFuture<'a, Vec<PeeringPayment>> {
+            unsupported("noop::peering_payments::find_due_for_renewal")
+        }
+
+        fn find_period_ended<'a>(
+            &'a self,
+            _now: chrono::DateTime<chrono::Utc>,
+            _limit: u64,
+            _after: Option<PeeringPaymentCursor>,
+        ) -> StorageFuture<'a, Vec<PeeringPayment>> {
+            unsupported("noop::peering_payments::find_period_ended")
+        }
+    }
+
     impl UserRepository for Noop {
         fn find_by_pubkey<'a>(&'a self, _pubkey: &'a Pubkey) -> StorageFuture<'a, Option<User>> {
             unsupported("noop::users::find_by_pubkey")
@@ -249,6 +296,10 @@ async fn the_repository_traits_are_dyn_compatible() {
 
         fn find_admitted_pubkeys<'a>(&'a self, _limit: u64) -> StorageFuture<'a, Vec<Pubkey>> {
             unsupported("noop::users::find_admitted_pubkeys")
+        }
+
+        fn users_revision<'a>(&'a self) -> StorageFuture<'a, u64> {
+            unsupported("noop::users::users_revision")
         }
     }
 
@@ -459,19 +510,20 @@ async fn the_repository_traits_are_dyn_compatible() {
     let _: Arc<dyn DvmJobRepository> = noop.clone();
     let _: Arc<dyn ReportRepository> = noop.clone();
     let _: Arc<dyn NotificationDeliveryLogRepository> = noop.clone();
+    let _: Arc<dyn PeeringPaymentRepository> = noop.clone();
     let _: Arc<dyn NotificationOutboxRepository> = noop;
 }
 
-/// The real backend coerces into the same nine forms without a database. Separate from the
+/// The real backend coerces into the same ten forms without a database. Separate from the
 /// `Noop` check so the seam still compiles and is tested with the `postgres` feature off.
 #[cfg(feature = "postgres")]
 #[tokio::test]
-async fn the_postgres_backend_coerces_to_all_nine_trait_objects() {
+async fn the_postgres_backend_coerces_to_all_ten_trait_objects() {
     use nostream_storage::PostgresBackend;
     use nostream_storage::repositories::{
         DvmJobRepository, EventRepository, InviteCodeRepository, InvoiceRepository,
         Nip05VerificationRepository, NotificationDeliveryLogRepository,
-        NotificationOutboxRepository, ReportRepository, UserRepository,
+        NotificationOutboxRepository, PeeringPaymentRepository, ReportRepository, UserRepository,
     };
 
     let backend = PostgresBackend::connect_lazy("postgres://postgres:postgres@127.0.0.1/postgres")
@@ -485,17 +537,18 @@ async fn the_postgres_backend_coerces_to_all_nine_trait_objects() {
     let _: &dyn ReportRepository = &backend;
     let _: &dyn NotificationDeliveryLogRepository = &backend;
     let _: &dyn NotificationOutboxRepository = &backend;
+    let _: &dyn PeeringPaymentRepository = &backend;
 }
 
-/// The embedded backend coerces into the same nine forms, from a store it opens itself.
+/// The embedded backend coerces into the same ten forms, from a store it opens itself.
 #[cfg(feature = "lmdb")]
 #[tokio::test]
-async fn the_lmdb_backend_coerces_to_all_nine_trait_objects() {
+async fn the_lmdb_backend_coerces_to_all_ten_trait_objects() {
     use nostream_storage::LmdbBackend;
     use nostream_storage::repositories::{
         DvmJobRepository, EventRepository, InviteCodeRepository, InvoiceRepository,
         Nip05VerificationRepository, NotificationDeliveryLogRepository,
-        NotificationOutboxRepository, ReportRepository, UserRepository,
+        NotificationOutboxRepository, PeeringPaymentRepository, ReportRepository, UserRepository,
     };
 
     let directory = tempfile::tempdir().expect("tempdir");
@@ -516,6 +569,37 @@ async fn the_lmdb_backend_coerces_to_all_nine_trait_objects() {
     let _: &dyn ReportRepository = &backend;
     let _: &dyn NotificationDeliveryLogRepository = &backend;
     let _: &dyn NotificationOutboxRepository = &backend;
+    let _: &dyn PeeringPaymentRepository = &backend;
+}
+
+/// The opened repository bundle carries the peering payment ledger on a live backend.
+#[cfg(feature = "lmdb")]
+#[tokio::test]
+async fn the_opened_repositories_expose_the_peering_payment_ledger() {
+    use nostream_core::Pubkey;
+    use nostream_storage::repositories::PeeringPaymentStatus;
+    use nostream_storage::{LmdbBackend, Repositories};
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let backend = LmdbBackend::open(directory.path())
+        .await
+        .expect("the store opens");
+    let repositories = Repositories::over(backend);
+    let peer = Pubkey::from_byte_array([97; 32]);
+
+    repositories
+        .peering_payments
+        .ensure_row(&peer)
+        .await
+        .expect("ensure_row");
+    let row = repositories
+        .peering_payments
+        .find_by_peer(&peer)
+        .await
+        .expect("find_by_peer")
+        .expect("the ensured row is visible through Repositories");
+    assert_eq!(row.peer_pubkey, peer);
+    assert_eq!(row.status, PeeringPaymentStatus::Unpaid);
 }
 
 #[cfg(all(feature = "lmdb", unix))]
@@ -917,5 +1001,112 @@ fn open_existing_on_a_missing_store_directory_keeps_the_open_lmdb_error() {
     assert!(
         !missing_store.exists(),
         "open_existing must not create a missing directory"
+    );
+}
+
+#[cfg(feature = "lmdb")]
+#[tokio::test]
+async fn open_existing_names_missing_newer_databases_and_creates_nothing() {
+    use heed::types::Bytes;
+
+    use nostream_storage::lmdb::LMDB_MAP_SIZE;
+    use nostream_storage::{LmdbBackend, LmdbEnv, StorageError, backend};
+
+    // The 30 named databases of a store written before peering payments were added.
+    const LEGACY_DATABASES: [&str; 30] = [
+        "events",
+        "events_by_created_at",
+        "events_by_author",
+        "events_deleted",
+        "events_expiring",
+        "replaceable",
+        "tags",
+        "users",
+        "invoices",
+        "invoices_pending",
+        "nip05_verifications",
+        "nip05_by_last_checked_at",
+        "invite_codes",
+        "invite_codes_by_created_at",
+        "invite_codes_by_expires_at",
+        "dvm_jobs",
+        "dvm_jobs_by_status_created_at",
+        "reports",
+        "reports_by_event_id",
+        "reports_actionable_by_created_at",
+        "reports_actionable_event",
+        "reports_actionable_pubkey",
+        "notification_outbox",
+        "outbox_by_status_created_at",
+        "outbox_by_status_updated_at",
+        "notification_delivery_log",
+        "delivery_log_by_created_at",
+        "delivery_log_by_outbox",
+        "events_by_term",
+        "meta",
+    ];
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let store = backend::store_dir(root.path());
+    let environment = LmdbEnv::open(&store, LMDB_MAP_SIZE).expect("legacy store opens");
+    {
+        let mut transaction = environment
+            .env()
+            .write_txn()
+            .expect("legacy write transaction opens");
+        for name in LEGACY_DATABASES {
+            environment
+                .env()
+                .create_database::<Bytes, Bytes>(&mut transaction, Some(name))
+                .expect("legacy database creates");
+        }
+        transaction.commit().expect("legacy schema commits");
+    }
+    let env = environment.env().clone();
+    drop(environment);
+    env.prepare_for_closing().wait();
+
+    let data_file = backend::store_file(root.path());
+    let before = std::fs::read(&data_file).expect("the legacy data file reads");
+    let error = LmdbBackend::open_existing(root.path())
+        .await
+        .expect_err("a store missing newer databases must be refused");
+    assert!(
+        matches!(error, StorageError::OutdatedStore { .. }),
+        "unexpected error: {error:?}"
+    );
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("peering_payments, peering_payments_by_status_period_end"),
+        "the refusal names every missing database: {rendered}"
+    );
+    assert!(
+        rendered.contains("Upgrade prerequisite"),
+        "the refusal names the upgrade prerequisite: {rendered}"
+    );
+    assert!(
+        rendered.contains("writable build") && rendered.contains("`LmdbBackend::open`"),
+        "the prerequisite gives the operator a writable open: {rendered}"
+    );
+    assert!(
+        rendered.contains("initialization-only writable open with the relay stopped"),
+        "the prerequisite names an initialization-only open with the relay offline: {rendered}"
+    );
+    assert!(
+        rendered.contains("not `nostreamd`") && rendered.contains("relay.restarted"),
+        "the prerequisite refuses daemon startup and says why: {rendered}"
+    );
+    assert!(
+        rendered.contains("not `--verify`"),
+        "the prerequisite is explicit that verification is not the writable open: {rendered}"
+    );
+    assert!(
+        rendered.contains(&store.display().to_string()),
+        "the refusal names the store: {rendered}"
+    );
+    assert_eq!(
+        std::fs::read(&data_file).expect("the data file reads after refusal"),
+        before,
+        "read-only open_existing did not create the missing named databases or mutate rows"
     );
 }

@@ -23,7 +23,8 @@ use nostream_services::services::payments_service::PaymentsService;
 use nostream_services::testing;
 use nostream_services::unavailable::ServiceStores;
 use nostream_storage::repositories::{
-    Invoice, InvoiceStatus, InvoiceUnit, StorageFuture, User, UserPatch, UserRepository,
+    Invoice, InvoicePurpose, InvoiceStatus, InvoiceUnit, StorageFuture, User, UserPatch,
+    UserRepository,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -150,6 +151,9 @@ fn invoice(unit: InvoiceUnit, amount_paid: Option<i64>) -> Invoice {
         amount_paid,
         unit,
         status: InvoiceStatus::Completed,
+        purpose: InvoicePurpose::Admission,
+        term_amount_msats: None,
+        term_period_seconds: None,
         description: "admission".to_owned(),
         confirmed_at: Some(DateTime::from_timestamp(1_700_000_000, 0).expect("a date")),
         expires_at: Some(DateTime::from_timestamp(1_700_100_000, 0).expect("a date")),
@@ -714,6 +718,10 @@ impl UserRepository for LatchingUsers {
     }
 
     /// The first scan signals and parks; every later one delegates.
+    fn users_revision<'a>(&'a self) -> StorageFuture<'a, u64> {
+        self.inner.users_revision()
+    }
+
     fn find_admitted_pubkeys<'a>(&'a self, limit: u64) -> StorageFuture<'a, Vec<Pubkey>> {
         Box::pin(async move {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -756,10 +764,10 @@ async fn a_confirm_dropped_inside_the_publish_has_already_enqueued_the_paid_row(
     let payer = testing::pubkey(1);
     let paid = invoice(InvoiceUnit::Sats, Some(2));
 
-    // shortcut: one of the publish's five awaits carries this test — the scan, the first that
-    // cannot be skipped once the gate passes; upgrade when a publish path can write before it.
-    // The select drops the confirm future when the publish reaches its scan: the supervisor's
-    // `abort_all` by other means.
+    // shortcut: the publish's users scan is the await this test parks on; it cannot be skipped
+    // once the gate passes because each confirm builds a fresh publisher; upgrade when a publish
+    // path can write before it. The select drops the confirm future when the publish reaches its
+    // scan: the supervisor's `abort_all` by other means.
     tokio::select! {
         result = fixture.service.confirm_invoice(&paid) => {
             panic!("the publish never reached find_admitted_pubkeys: {result:?}");

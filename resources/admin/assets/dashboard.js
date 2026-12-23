@@ -918,11 +918,7 @@
     settingsError?.classList.add('d-none')
   }
 
-  const getReloadBehavior = (path) => {
-    return path.startsWith('workers.') || path.startsWith('payments') || path.startsWith('network.')
-      ? 'restart required'
-      : 'hot reload'
-  }
+  const getReloadBehavior = (_path) => 'restart required'
 
   const updateStagedChangesUi = () => {
     const pendingCount = stagedSettingsChanges.size
@@ -1528,10 +1524,12 @@
         return
       }
 
-      const restartRequired = (body.changes ?? []).some((change) => change.reload === 'restart-required')
+      const restartRequired =
+        (body.changes ?? []).length === 0 ||
+        (body.changes ?? []).some((change) => change.reload === 'restart-required')
       const successMessage = restartRequired
         ? 'Settings saved atomically with a backup. Restart the relay to activate marked changes.'
-        : 'Settings saved atomically with a backup. Changes will hot reload.'
+        : 'Settings saved atomically with a backup.'
       settingsLoaded = false
       await loadSettingsData(true)
       showSettingsSuccess(successMessage)
@@ -1630,11 +1628,23 @@
       snapshot.health?.database?.ok ? statusLabels.database.healthy : statusLabels.database.fault,
       snapshot.health?.database?.ok ? 'status-ok' : 'status-down',
     )
-    setStatusText(
-      'metric-redis',
-      snapshot.health?.redis?.ok ? statusLabels.redis.healthy : statusLabels.redis.fault,
-      snapshot.health?.redis?.ok ? 'status-ok' : 'status-down',
-    )
+
+    const redisCard = document.getElementById('metric-redis-card')
+    const hasRedis = snapshot.health?.redis != null
+    if (redisCard) {
+      redisCard.classList.toggle('d-none', !hasRedis)
+    }
+    document.querySelectorAll('[data-health-card]').forEach((card) => {
+      card.classList.toggle('col-md-3', hasRedis)
+      card.classList.toggle('col-md-4', !hasRedis)
+    })
+    if (hasRedis) {
+      setStatusText(
+        'metric-redis',
+        snapshot.health.redis.ok ? statusLabels.redis.healthy : statusLabels.redis.fault,
+        snapshot.health.redis.ok ? 'status-ok' : 'status-down',
+      )
+    }
 
     setMetricValue('metric-events-per-second', snapshot.metrics?.eventsPerSecond, 2)
     setMetricValue('metric-events-rejected-per-second', snapshot.metrics?.eventsRejectedPerSecond, 2)

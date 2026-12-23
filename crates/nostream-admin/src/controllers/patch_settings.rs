@@ -31,15 +31,10 @@ pub enum SettingsWrite {
     Refused { status: StatusCode, body: Value },
 }
 
-/// `getSettingsReloadBehavior`: `restart-required` for `workers.`, `payments` and `network.`,
-/// else `hot-reload` (Value 15 — `payments` is compared without a dot, as written).
-pub fn reload_behavior(path: &str) -> &'static str {
-    if path.starts_with("workers.") || path.starts_with("payments") || path.starts_with("network.")
-    {
-        "restart-required"
-    } else {
-        "hot-reload"
-    }
+/// `getSettingsReloadBehavior`: while no daemon subsystem re-reads settings at runtime, every
+/// write requires a relay restart (`restart-required`, ADR 0014 D8).
+pub fn reload_behavior(_path: &str) -> &'static str {
+    "restart-required"
 }
 
 fn redacted_change(change: &SettingsChange) -> Value {
@@ -49,11 +44,11 @@ fn redacted_change(change: &SettingsChange) -> Value {
     serde_json::to_value(redacted).unwrap_or(Value::Null)
 }
 
-/// Applies the patch to the user document and the merged document together, the way the
-/// capture does, so validation sees what the next read will.
+/// Applies the patch to the user document, then derives the merged document the save will
+/// produce from it, so validation sees what the next read will.
 fn apply_changes(
     user: &serde_yaml::Value,
-    merged: &serde_yaml::Value,
+    defaults: &serde_yaml::Value,
     changes: &[SettingsChange],
 ) -> Result<(serde_yaml::Value, serde_yaml::Value), String> {
     let mut next_user = user.clone();
@@ -67,15 +62,11 @@ fn apply_changes(
             .map_err(|error| format!("{}: {error}", change.path))?;
     }
 
-    let mut next_merged = merged.clone();
-    for change in changes {
-        let value = nostream_config::path::get_by_path(&next_user, &change.path)
-            .map_err(|error| format!("{}: {error}", change.path))?
-            .cloned()
-            .unwrap_or(serde_yaml::Value::Null);
-        next_merged = nostream_config::path::set_by_path(&next_merged, &change.path, value)
-            .map_err(|error| format!("{}: {error}", change.path))?;
-    }
+    // The merged document is the deep merge of the defaults with the saved document, never the
+    // old merged document with the value poked into it: a container write replaces the whole
+    // block, and poking it drops the defaults' keys the next read restores (an operator's
+    // `admin.notifications` without `events` or `retry`).
+    let next_merged = nostream_config::merge(defaults, &next_user);
 
     Ok((next_user, next_merged))
 }
@@ -118,7 +109,7 @@ fn write_locked(
     list_form: bool,
     remote_address: &str,
 ) -> Result<(SettingsWrite, Option<Value>), crate::error::AdminError> {
-    let (merged, defaults) = state.merged_document()?;
+    let defaults = state.defaults_document()?;
 
     // The path guards, before anything is written: a write-protected path first, then the
     // schema check (Value 14).
@@ -150,7 +141,7 @@ fn write_locked(
     }
 
     let user = state.user_document()?;
-    let Ok((next_user, next_merged)) = apply_changes(&user, &merged, changes) else {
+    let Ok((next_user, next_merged)) = apply_changes(&user, &defaults, changes) else {
         return Ok((
             SettingsWrite::Refused {
                 status: StatusCode::BAD_REQUEST,
@@ -179,7 +170,7 @@ fn write_locked(
         ));
     }
 
-    let validation = nostream_config::validate_document(&next_merged, &defaults);
+    let validation = nostream_config::validate_document_and_fit(&next_merged, &defaults);
     if !validation.is_empty() {
         return Ok((
             SettingsWrite::Refused {
@@ -261,27 +252,28 @@ mod tests {
 
     #[test]
     fn the_reload_class_is_the_capture_s() {
-        assert_eq!(reload_behavior("workers.count"), "restart-required");
-        assert_eq!(reload_behavior("payments"), "restart-required");
-        assert_eq!(reload_behavior("payments.enabled"), "restart-required");
-        assert_eq!(
-            reload_behavior("network.maxPayloadSize"),
-            "restart-required"
-        );
-        assert_eq!(reload_behavior("wot.enabled"), "hot-reload");
-        assert_eq!(reload_behavior("info.name"), "hot-reload");
+        for path in [
+            "workers.count",
+            "payments",
+            "payments.enabled",
+            "network.maxPayloadSize",
+            "wot.enabled",
+            "info.name",
+        ] {
+            assert_eq!(reload_behavior(path), "restart-required", "{path}");
+        }
     }
 
     #[test]
     fn a_change_lands_in_both_documents() {
         let user: serde_yaml::Value = serde_yaml::from_str("info:\n  name: Old\n").unwrap();
-        let merged: serde_yaml::Value =
+        let defaults: serde_yaml::Value =
             serde_yaml::from_str("info:\n  name: Old\n  description: shipped\n").unwrap();
         let changes = vec![SettingsChange {
             path: "info.name".to_owned(),
             value: json!("New"),
         }];
-        let (next_user, next_merged) = apply_changes(&user, &merged, &changes).unwrap();
+        let (next_user, next_merged) = apply_changes(&user, &defaults, &changes).unwrap();
         assert_eq!(
             next_user["info"]["name"],
             serde_yaml::Value::String("New".to_owned())
